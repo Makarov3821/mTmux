@@ -10,6 +10,54 @@ import kotlin.test.*
 
 /** Opt-in: scripts/test_ssh.py creates a loopback-only, disposable OpenSSH fixture. */
 class SshIntegrationTest {
+    @Test fun `wide table reads wrapped history over SSH and rejects a changed pane`() {
+        val path = System.getenv("MTMUX_TEST_TMUX")
+        trusted().use { client ->
+            client.connect(login())
+            val tmux = Tmux.quote(path) + " -u"
+            fun exec(command: String): String {
+                val result = client.exec(command)
+                assertEquals(0, result.status, result.error)
+                return result.output
+            }
+            fun border(left: String, join: String, right: String) =
+                listOf(20, 40).joinToString(join, left, right) { "─".repeat(it) }
+            val table = listOf(
+                border("┌", "┬", "┐"),
+                "│" + " source".padEnd(20) + "│" + " right side".padEnd(40) + "│",
+                border("└", "┴", "┘")
+            )
+            val drawing = table.joinToString("\n", prefix = "Report\n", postfix = "\n" + "\n".repeat(30))
+            val command = "printf '%s' " + Tmux.quote(drawing) + "; exec sleep 30"
+            val session = exec("$tmux new-session -d -P -F '#{session_id}' -s wide-history -x 100 -y 24 " +
+                Tmux.quote(command)).trim()
+            val sessionTarget = Tmux.quote(session)
+            try {
+                val binding = PaneBinding.parse(session, exec(Tmux.binding(session, path)).trim())
+                val target = Tmux.quote(binding.target)
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!exec("$tmux capture-pane -p -J -t $target -S -").contains("right side")) {
+                    assertTrue(System.nanoTime() < deadline, "The table never reached tmux history")
+                }
+                exec("$tmux resize-window -t $target -x 40 -y 24")
+                exec("$tmux copy-mode -t $target && $tmux send-keys -t $target -X history-top")
+                val offset = exec("$tmux display-message -p -t $target '#{scroll_position}'").trim().toInt()
+                val screen = exec("$tmux capture-pane -p -t $target -S ${-offset} -E ${23 - offset}")
+                    .removeSuffix("\n").split('\n')
+                val row = screen.indexOfFirst { it.endsWith('┐') && !it.startsWith('┌') }
+                assertTrue(row > 0)
+                val cells = screen.map { line -> line.padEnd(40).map(Char::toString) }
+                val selection = TerminalRowSelection(40, row, 10, 0, cells)
+                assertEquals(WideTable(table, 63), WideTables.read(client, binding, path, selection))
+                assertNull(WideTables.read(client, binding, path, selection.copy(row = 12)))
+                exec("$tmux split-window -t $target 'sleep 30'")
+                assertNull(WideTables.read(client, binding, path, selection))
+            } finally {
+                exec("$tmux kill-session -t $sessionTarget")
+            }
+        }
+    }
+
     @Test fun `SFTP binary reads share SSH and cancelling a file channel leaves exec usable`() {
         val original=login()
         val source=File.createTempFile("mtmux-sftp-[*?]-", ".png")

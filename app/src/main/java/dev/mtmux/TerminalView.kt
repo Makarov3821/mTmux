@@ -16,6 +16,7 @@ import android.webkit.WebResourceError
 import android.webkit.WebChromeClient
 import android.webkit.ConsoleMessage
 import androidx.webkit.WebViewAssetLoader
+import dev.mtmux.core.TerminalRowSelection
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.util.Base64
@@ -39,7 +40,8 @@ class TerminalView(
     private val onReading: (Boolean) -> Unit = {},
     private val onBinaryInput: (String, ByteArray) -> Unit = { _, _ -> },
     private val onFocusInput: () -> Unit = {},
-    private val onOpenLink: (String, String) -> Unit = { _, _ -> }
+    private val onOpenLink: (String, String) -> Unit = { _, _ -> },
+    private val onSelectWideTable: (String, TerminalRowSelection?) -> Unit = { _, _ -> }
 ) : WebView(context) {
     private val acknowledgements = ConcurrentHashMap<String, CountDownLatch>()
     private val sequence = AtomicLong()
@@ -108,6 +110,7 @@ class TerminalView(
     }
     fun font(size: Int) = js("setFont($size)")
     fun copySelection() = js("copySelection()")
+    fun selectWideTable(enabled: Boolean) = js("setWideTableSelection($enabled)")
     fun snapshot(onResult: (TerminalSnapshot) -> Unit) {
         if (disposed) return
         val token = activeToken
@@ -166,6 +169,29 @@ class TerminalView(
     }
 
     private inner class Bridge {
+        @JavascriptInterface fun selectWideTable(token: String, payload: String) {
+            if (payload.length > 96_000) return
+            post {
+                if (disposed || token.isEmpty() || token != activeToken) return@post
+                val selection = if (payload.isEmpty()) null else runCatching {
+                    val data = JSONObject(payload)
+                    val columns = data.getInt("columns")
+                    val row = data.getInt("row")
+                    val column = data.getInt("column")
+                    val firstRow = data.getInt("firstRow")
+                    val rows = data.getJSONArray("cells")
+                    require(columns in 2..300 && row in 0..999 && column in 0 until columns &&
+                        firstRow in 0..row && rows.length() in 1..21 && row - firstRow < rows.length())
+                    TerminalRowSelection(columns, row, column, firstRow, List(rows.length()) { index ->
+                        val cells = rows.getJSONArray(index)
+                        require(cells.length() == columns)
+                        List(columns) { cells.getString(it) }
+                    })
+                }.getOrNull()
+                onSelectWideTable(token, selection)
+            }
+        }
+
         @JavascriptInterface fun openLink(token: String, uri: String) {
             if(uri.length>8192 || uri.any { it.isISOControl() }) return
             post { if(!disposed && token==activeToken && token.isNotEmpty()) onOpenLink(token,uri) }

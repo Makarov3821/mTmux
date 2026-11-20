@@ -78,7 +78,7 @@ class TerminalUiTest {
         return requireNotNull(result)
     }
 
-    private fun evaluate(view: TerminalView, script: String): String {
+    private fun evaluate(view: WebView, script: String): String {
         val done = CountDownLatch(1)
         var result = ""
         compose.runOnUiThread { view.evaluateJavascript(script) { result = it; done.countDown() } }
@@ -1264,6 +1264,117 @@ class TerminalUiTest {
         compose.onNodeWithTag("terminal-title").assertExists()
         saveScreenshot("terminal-named-tmux")
         disconnectFixture()
+    }
+
+    @Test fun wideTablePreviewRecoversWrappedHistoryAndScrollsHorizontally() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue("Use scripts/test_ssh.py --android", args.containsKey("fixtureTmux"))
+        val path = requireNotNull(args.getString("fixtureTmux"))
+        val port = requireNotNull(args.getString("fixturePort")).toInt()
+        val login = Login("127.0.0.1", port, requireNotNull(args.getString("fixtureUser")), "",
+            Base64.getDecoder().decode(requireNotNull(args.getString("fixtureKey"))))
+        val controller = dev.mtmux.core.SshClient(object : dev.mtmux.core.PinStore {
+            override fun get(endpoint: String) = args.getString("fixtureHostKey")
+        })
+        val quote = dev.mtmux.core.Tmux::quote
+        val tmux = quote(path) + " -u"
+        val widths = listOf(16, 38, 36)
+        fun border(left: String, join: String, right: String) =
+            widths.joinToString(join, left, right) { "─".repeat(it + 2) }
+        fun row(vararg cells: Pair<String, Int>) = cells.zip(widths).joinToString("│", "│", "│") { (cell, width) ->
+            " " + cell.first + " ".repeat(width + 1 - cell.second)
+        }
+        val lines = listOf(
+            border("┌", "┬", "┐"),
+            row("来源" to 4, "收录" to 4, "不收" to 4),
+            border("├", "┼", "┤"),
+            row("USPTO-30K" to 9, "普通分子" to 8, "RIGHT-MOST" to 10),
+            border("└", "┴", "┘")
+        )
+        controller.connect(login)
+        try {
+            fun remote(command: String): String {
+                val result = controller.exec(command)
+                assertEquals(result.error, 0, result.status)
+                return result.output.trim()
+            }
+            val drawing = lines.joinToString("\n", prefix = "Report\n", postfix = "\n" + "\n".repeat(24)) { "  $it" }
+            val print = "printf '%s' " + quote(drawing) + "; exec sleep 120"
+            val (session, pane) = remote("$tmux new-session -d -P -F '#{session_id} #{pane_id}' -s wide-table -x 110 -y 24 " +
+                quote(print)).split(' ')
+            val paneTarget = quote(pane)
+            remote("$tmux resize-window -t $paneTarget -x 110 -y 24")
+            compose.waitUntil(10000) { remote("$tmux capture-pane -p -J -S - -t $paneTarget").contains("RIGHT-MOST") }
+            showTerminalForFixture()
+            val view = terminal()
+            compose.waitUntil(30000) { evaluate(view, "typeof window.receive") == "\"function\"" }
+            compose.runOnUiThread {
+                compose.activity.getSharedPreferences("host-pins", 0).edit()
+                    .putString("[127.0.0.1]:$port", args.getString("fixtureHostKey")).commit()
+                MainActivity::class.java.getDeclaredMethod("connect", Login::class.java, String::class.java,
+                    String::class.java, Boolean::class.javaPrimitiveType).apply { isAccessible = true }
+                    .invoke(compose.activity, login, path, session, false)
+            }
+            compose.waitUntil(30000) { evaluate(view, "connected") == "true" }
+            val columns = evaluate(view, "terminal.cols").toInt()
+            assertTrue("Fixture requires a viewport narrower than the table", columns in 24..55)
+            remote("$tmux set-window-option -t $paneTarget window-size latest")
+            compose.waitUntil(10000) { remote("$tmux display-message -p -t $paneTarget '#{pane_width}'") == columns.toString() }
+            remote("$tmux copy-mode -t $paneTarget && $tmux send-keys -t $paneTarget -X history-top")
+            val positionScript = """
+                (() => {
+                  const buffer = terminal.buffer.active;
+                  for (let row = 1; row < terminal.rows; row++) {
+                    const content = buffer.getLine(buffer.viewportY + row)?.translateToString(true);
+                    if (!content || !content.includes('RIGHT-MOST') || content.includes('USPTO-30K')) continue;
+                    const bounds = document.querySelector('.xterm-screen').getBoundingClientRect();
+                    return { x: (bounds.left + bounds.width / 3) * devicePixelRatio,
+                      y: (bounds.top + (row + 0.5) * bounds.height / terminal.rows) * devicePixelRatio };
+                  }
+                  return null;
+                })()
+            """.trimIndent()
+            try {
+                compose.waitUntil(15000) { evaluate(view, positionScript) != "null" }
+            } catch (failure: ComposeTimeoutException) {
+                throw AssertionError("Wrapped border missing on screen. columns=$columns, screen=" +
+                    evaluate(view, "terminalSnapshot().text"), failure)
+            }
+            val before = remote("$tmux display-message -p -t $paneTarget '#{pane_width}:#{pane_mode}:#{scroll_position}'")
+            openTools()
+            compose.onNodeWithTag("select-wide-table").performScrollTo().performClick()
+            compose.waitUntil(10000) { evaluate(view, "selectingWideTable") == "true" }
+            val position = org.json.JSONObject(evaluate(view, positionScript))
+            compose.onNodeWithTag("terminal-webview").performTouchInput {
+                click(androidx.compose.ui.geometry.Offset(position.getDouble("x").toFloat(), position.getDouble("y").toFloat()))
+            }
+            var preview: WebView? = null
+            try {
+                compose.waitUntil(15000) {
+                    compose.runOnUiThread { preview = appWindows().firstNotNullOfOrNull { root -> root.findViewWithTag("wide-table-webview") } }
+                    preview != null
+                }
+            } catch (failure: ComposeTimeoutException) {
+                val rows = evaluate(view, "Array.from({length:terminal.rows},(_,i)=>terminal.buffer.active.getLine(terminal.buffer.active.viewportY+i)?.translateToString(true))")
+                val info = remote("$tmux display-message -p -t $paneTarget '#{pane_width}:#{pane_height}:#{pane_mode}:#{scroll_position}'")
+                throw AssertionError("Wide table did not open. Client rows=$rows, pane=$info, tap=$position", failure)
+            }
+            val content = requireNotNull(preview)
+            compose.waitUntil(15000) { evaluate(content, "document.getElementById('viewport')?.dataset.ready") == "\"true\"" }
+            assertEquals("true", evaluate(content, "document.getElementById('grid').textContent.includes('RIGHT-MOST')"))
+            compose.runOnUiThread {
+                assertFalse(ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
+            }
+            saveScreenshot("wide-table-left")
+            compose.onNodeWithTag("wide-table-content").performTouchInput { swipeLeft() }
+            compose.waitUntil(10000) { evaluate(content, "document.getElementById('viewport').scrollLeft > 0") == "true" }
+            saveScreenshot("wide-table-right")
+            compose.onNodeWithTag("close-wide-table").performClick()
+            assertEquals(before, remote("$tmux display-message -p -t $paneTarget '#{pane_width}:#{pane_mode}:#{scroll_position}'"))
+        } finally {
+            disconnectFixture()
+            controller.close()
+        }
     }
 
     @Test fun codexStyleFilePathsOpenRemotePreviewsWithoutFocusingTheIme() {

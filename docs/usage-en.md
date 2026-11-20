@@ -61,6 +61,7 @@ Tap the terminal or the keyboard button at the top to type directly. Chinese tex
 - Tapping a quick reply sends it and presses Enter. Use the edit icon to change a saved reply. An existing local draft is neither replaced nor cleared.
 - Use the top edit button or **Tools → Edit text** for longer text. New manual drafts use **Insert into terminal**, which writes to the current target without pressing Enter. Speech drafts use the behavior described below.
 - **Tools → Select & copy** opens a copy of the loaded terminal text. Use the system selection handles to copy it. Scroll in the terminal first to load earlier content.
+- In tmux history, choose **Tools → View wide table**, tap a row in the table, and swipe left or right in the preview. This works with complete boxed tables whose soft wraps are still available.
 
 With remote touch enabled, vertical swipes send wheel events, taps send left clicks, and a long press followed by release sends a right click. Scroll speed ranges from 1× to 10×. Higher settings send more wheel events; tmux or the remote program determines the number of lines scrolled. A plain shell without mouse support scrolls the phone's local terminal history.
 

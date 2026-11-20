@@ -451,6 +451,9 @@ class MainActivity : AppCompatActivity() {
         var showTools by remember { mutableStateOf(false) }
         var showDetails by remember { mutableStateOf(false) }
         var copySnapshot by remember { mutableStateOf<TerminalSnapshot?>(null) }
+        var pickingWideTable by remember(wireToken, replyPane) { mutableStateOf(false) }
+        var wideTableJob by remember(wireToken, replyPane) { mutableStateOf<Job?>(null) }
+        var wideTable by remember(wireToken, replyPane) { mutableStateOf<WideTable?>(null) }
         var preview by remember { mutableStateOf<PreviewRequest?>(null) }
         var externalLink by remember { mutableStateOf<String?>(null) }
         var voiceActive by remember {mutableStateOf(false)}
@@ -462,7 +465,8 @@ class MainActivity : AppCompatActivity() {
         val sticky=remember(wireToken,draftScopeKey,replyPane?.identity,showConfig) {StickyKeys()}
         val keyToken=wireToken
         val keyBinding=replyPane
-        val keysEnabled=!showConfig && keyToken.isNotEmpty() && !pastePending && !busy && preview==null
+        val keysEnabled=!showConfig && keyToken.isNotEmpty() && !pastePending && !busy && preview==null &&
+            !pickingWideTable && wideTableJob == null && wideTable == null
         fun clearModifiers() { if(sticky.modifiers!=0) {sticky.clear(); directInput.modifiers=0; directInput.restart()} }
         LaunchedEffect(keysEnabled,showTools,quickReplyTarget,copySnapshot,editorOpen) {
             if((!keysEnabled || showTools || quickReplyTarget!=null || copySnapshot!=null || editorOpen) && sticky.modifiers!=0) {
@@ -521,6 +525,13 @@ class MainActivity : AppCompatActivity() {
             focusManager.clearFocus(force = true); keyboard?.hide(); showConfig = true
         }
         BackHandler(enabled = !showConfig) { home() }
+        fun cancelWideTable() {
+            terminalView?.selectWideTable(false)
+            pickingWideTable = false
+            wideTableJob?.cancel()
+            wideTableJob = null
+        }
+        BackHandler(enabled = !showConfig && (pickingWideTable || wideTableJob != null)) { cancelWideTable() }
         // Returning home from outside the composable (remote exit) must also drop the terminal's input focus.
         LaunchedEffect(showConfig) { if (showConfig) { focusManager.clearFocus(force = true); keyboard?.hide() } }
         fun sendDraft(text: String, enter: Boolean, token: String = wireToken, clearDraft: Boolean = true) {
@@ -577,7 +588,8 @@ class MainActivity : AppCompatActivity() {
             if(host in listOf("localhost","127.0.0.1","::1","[::1]")) externalLink=uri else browser(uri)
         }
         val openLink by rememberUpdatedState<(String,String)->Unit>({token,uri ->
-            if(token==wireToken && token.isNotEmpty() && !showConfig && !editorOpen && !showTools && !showDetails && !voiceActive && quickReplyTarget==null && copySnapshot==null && challenge==null && preview==null) {
+            if(token==wireToken && token.isNotEmpty() && !showConfig && !editorOpen && !showTools && !showDetails && !voiceActive && quickReplyTarget==null && copySnapshot==null && challenge==null && preview==null &&
+                !pickingWideTable && wideTableJob == null && wideTable == null) {
                 val normalized=if(uri.contains("://")) uri else RemoteFilePaths.withoutLine(uri)
                 val parsed=android.net.Uri.parse(normalized)
                 when(parsed.scheme?.lowercase()) {
@@ -593,6 +605,28 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     else -> status=TerminalStatus(uiText(R.string.preview_unsupported),alert=true)
+                }
+            }
+        })
+        val selectWideTable by rememberUpdatedState<(String, TerminalRowSelection?) -> Unit>({ token, selection ->
+            if (token == wireToken && pickingWideTable) {
+                pickingWideTable = false
+                val binding = replyPane
+                val connection = client
+                val path = connectedPath
+                if (selection == null || binding == null || connection == null) {
+                    status = TerminalStatus(uiText(R.string.wide_table_unavailable), alert = true)
+                } else {
+                    wideTableJob = scope.launch {
+                        val table = withContext(Dispatchers.IO) {
+                            runCatching { WideTables.read(connection, binding, path, selection) }.getOrNull()
+                        }
+                        if (token == wireToken && binding == replyPane && connection === client) {
+                            wideTableJob = null
+                            if (table == null) status = TerminalStatus(uiText(R.string.wide_table_unavailable), alert = true)
+                            else wideTable = table
+                        }
+                    }
                 }
             }
         })
@@ -697,7 +731,8 @@ class MainActivity : AppCompatActivity() {
                             onReading = { reading = it },
                             onBinaryInput = { token, bytes -> submitBytes(token, bytes) },
                             onFocusInput = {currentFocusInput()},
-                            onOpenLink = {token,uri ->openLink(token,uri)}
+                            onOpenLink = {token,uri ->openLink(token,uri)},
+                            onSelectWideTable = {token,selection -> selectWideTable(token, selection)}
                         ).also { terminalView = it }
                     }, update = { it.appearance(dark,palette=palette); it.viewport(visibleTerminalHeight / density.density) }, modifier = Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).requiredHeight(gridHeight).align(Alignment.TopStart).testTag("terminal-webview"))
                     if (renderedBytes == 0L && !(busy && wireToken.isEmpty() && connectSteps.isNotEmpty()) && !(!busy && wireToken.isEmpty() && connectFailure != null)) {
@@ -714,6 +749,20 @@ class MainActivity : AppCompatActivity() {
                     }
                     // The native IME endpoint has no visible text field or persistent draft.
                     AndroidView(factory={directInput},modifier=Modifier.size(1.dp).align(Alignment.BottomStart).testTag("terminal-ime"))
+                    if (pickingWideTable || wideTableJob != null) {
+                        Surface(
+                            Modifier.align(Alignment.BottomCenter).padding(8.dp),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            shadowElevation = 6.dp
+                        ) {
+                            Row(Modifier.padding(start = 14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text(stringResource(if (pickingWideTable) R.string.wide_table_pick else R.string.wide_table_loading))
+                                AppIconButton(UiSymbol.CLOSE, stringResource(R.string.common_cancel),
+                                    { cancelWideTable() }, Modifier.testTag("cancel-wide-table"), tone = IconTone.PLAIN)
+                            }
+                        }
+                    }
                     // Status overlays do not change terminal size or move its reading anchor.
                     val selection = reconnectTarget ?: recentTasks.firstOrNull()?.let { task ->
                         profileStore.all().firstOrNull { task.matches(it) }?.let { TaskConnection(it, task) }
@@ -884,6 +933,19 @@ class MainActivity : AppCompatActivity() {
                                 showTools = false; keyboard?.hide()
                                 terminalView?.snapshot { snapshot -> copySnapshot = snapshot }
                             }, shape=RoundedCornerShape(14.dp), modifier=Modifier.fillMaxWidth().height(48.dp).testTag("select-terminal-text")) { AppIcon(UiSymbol.COPY,modifier=Modifier.size(18.dp));Spacer(Modifier.width(8.dp));Text(stringResource(R.string.tools_select_copy)) }
+                            if (replyPane != null) {
+                                TextButton(
+                                    onClick = {
+                                        showTools = false
+                                        directInput.retire()
+                                        keyboard?.hide()
+                                        pickingWideTable = true
+                                        terminalView?.selectWideTable(true)
+                                    },
+                                    enabled = keysEnabled,
+                                    modifier = Modifier.fillMaxWidth().testTag("select-wide-table")
+                                ) { Text(stringResource(R.string.wide_table_action)) }
+                            }
                             
                             TextButton(onClick = { draft.text = ""; voiceDraftTargets.remove(draftScopeKey); showTools = false }) { Text(stringResource(R.string.tools_clear_draft),color=MaterialTheme.colorScheme.error) }
                             Text(stringResource(R.string.tools_terminal_info, cols, rows, renderedBytes), style = MaterialTheme.typography.bodySmall.copy(fontFamily=FontFamily.Monospace),color=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -901,6 +963,7 @@ class MainActivity : AppCompatActivity() {
                     }
                 }) }
                 copySnapshot?.let { snapshot -> TerminalCopyDialog(snapshot, fontSize, dark, onClose={copySnapshot=null}) }
+                wideTable?.let { WideTableDialog(it, fontSize, dark, palette, onClose = { wideTable = null }) }
                 if (editorOpen) {
                     val valid=editorToken==wireToken && editorTarget==draftScopeKey && wireToken.isNotEmpty()
                     val sendWithEnter=voiceDraftTargets[draftScopeKey]==true && voiceSendWithEnter

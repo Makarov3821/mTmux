@@ -20,6 +20,7 @@ let draftData = null;
 let writes = Promise.resolve();
 let gesture = null;
 let remoteTouch = true;
+let selectingWideTable = false;
 let scrollSensitivity = 1;
 let scrollFrame = 0;
 function cancelGesture() {
@@ -73,6 +74,7 @@ window.receive = (base64, id, token = connectionToken) => {
 };
 window.setConnection = token => {
   cancelGesture();
+  selectingWideTable = false;
   window.showComposition('');
   connected = token !== '';
   inputFocused = false;
@@ -144,8 +146,35 @@ window.resetTerminal = () => { writes = writes.then(() => terminal.reset()); };
 // Never substitute arrow keys when the application has not requested a mouse.
 const container = document.getElementById('terminal');
 const screen = terminal.element.querySelector('.xterm-screen');
+window.setWideTableSelection = enabled => {
+  cancelGesture();
+  selectingWideTable = enabled;
+};
+function selectWideTableRow(x, y) {
+  const bounds = screen.getBoundingClientRect();
+  const buffer = terminal.buffer.active;
+  const row = Math.floor((y - bounds.top) * terminal.rows / bounds.height);
+  const column = Math.floor((x - bounds.left) * terminal.cols / bounds.width);
+  if (row < 0 || row >= terminal.rows || column < 0 || column >= terminal.cols ||
+      buffer.viewportY !== buffer.baseY || terminal.cols > 300) {
+    NativeTerminal.selectWideTable(connectionToken, '');
+    return;
+  }
+  const firstRow = Math.max(0, row - 10);
+  const cells = [];
+  for (let index = firstRow; index <= Math.min(terminal.rows - 1, row + 10); index++) {
+    const line = buffer.getLine(buffer.viewportY + index);
+    cells.push(Array.from({ length: terminal.cols }, (_, col) => {
+      const cell = line?.getCell(col);
+      return cell?.getWidth() === 0 ? '' : cell?.getChars() || ' ';
+    }));
+  }
+  NativeTerminal.selectWideTable(connectionToken, JSON.stringify({
+    columns: terminal.cols, row, column, firstRow, cells
+  }));
+}
 const fileLinks = TerminalLinks.install(terminal,screen,uri=> {
-  if(connected) NativeTerminal.openLink?.(connectionToken,uri);
+  if(connected && !selectingWideTable) NativeTerminal.openLink?.(connectionToken,uri);
 });
 // Touch targets must outlive xterm's replaceChildren() on every text redraw.
 // Otherwise a finger starting on a glyph remains targeted at a detached span
@@ -235,6 +264,11 @@ container.addEventListener('touchmove', event => {
   event.stopImmediatePropagation();
 }, {capture: true, passive: false});
 container.addEventListener('touchend', event => {
+  if (selectingWideTable && gesture && !gesture.moved && gesture.token === connectionToken && connected) {
+    selectingWideTable = false;
+    selectWideTableRow(gesture.x, gesture.y);
+    cancelGesture(); event.preventDefault(); event.stopImmediatePropagation(); return;
+  }
   if(gesture && !gesture.moved && gesture.token===connectionToken && connected && performance.now()-gesture.started<550 && gesture.link) {
     const target=fileLinks.hit(gesture.x,gesture.y);
     if(target?.uri && target.uri===gesture.link.uri && target.line===gesture.link.line && target.row===gesture.link.row) {

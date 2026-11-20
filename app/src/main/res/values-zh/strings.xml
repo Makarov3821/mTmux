@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="wide_table_action">查看宽表</string>
+    <string name="wide_table_pick">点按表格中的一行</string>
+    <string name="wide_table_loading">正在打开表格…</string>
+    <string name="wide_table_title">宽表预览</string>
+    <string name="wide_table_unavailable">无法恢复表格，请从 tmux 历史中重试。</string>
     <string name="common_back">返回</string>
     <string name="common_cancel">取消</string>
     <string name="common_clear">清除</string>
