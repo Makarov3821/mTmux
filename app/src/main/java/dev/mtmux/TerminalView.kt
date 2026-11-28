@@ -6,6 +6,8 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.view.MotionEvent
 import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
@@ -13,6 +15,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.webkit.WebResourceError
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.ConsoleMessage
 import androidx.webkit.WebViewAssetLoader
@@ -34,7 +37,7 @@ class TerminalView(
     private val onInput: (String, String) -> Unit,
     private val onDraftInput: (String, String, String) -> Unit,
     private val onRendered: (Int) -> Unit,
-    private val onFailure: (UiText) -> Unit,
+    private val onFailure: (TerminalView, UiText) -> Unit,
     private val onPasteFinished: (String) -> Unit,
     private val onNotice: (TerminalStatus) -> Unit,
     private val onReading: (Boolean) -> Unit = {},
@@ -46,9 +49,19 @@ class TerminalView(
     private val acknowledgements = ConcurrentHashMap<String, CountDownLatch>()
     private val sequence = AtomicLong()
     @Volatile private var disposed = false
+    @Volatile private var failed = false
     @Volatile private var activeToken = ""
     private var pageReady = false
     private val pendingScripts = mutableListOf<String>()
+    private val main = Handler(Looper.getMainLooper())
+    private val startupTimeout = Runnable {
+        if (usable() && !pageReady) {
+            DebugLog.event(DebugLog.Event.WEB_INIT_TIMEOUT)
+            failPage(R.string.web_init_incomplete)
+        }
+    }
+
+    private fun usable() = !disposed && !failed
 
     init {
         setBackgroundColor(0xFF111916.toInt())
@@ -62,7 +75,12 @@ class TerminalView(
         webViewClient = object : WebViewClient() {
             override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError) {
                 DebugLog.event(DebugLog.Event.WEB_LOAD_FAILED,error.errorCode)
-                if (request.isForMainFrame) onFailure(uiText(R.string.web_load_failed))
+                if (request.isForMainFrame) failPage(R.string.web_load_failed)
+            }
+            override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                DebugLog.event(DebugLog.Event.WEB_RENDERER_GONE, if (detail.didCrash()) 1 else 0)
+                failPage(R.string.web_renderer_gone)
+                return true
             }
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
             override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse {
@@ -72,15 +90,32 @@ class TerminalView(
         }
         webChromeClient = object : WebChromeClient() {
             override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-                if (message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
-                    DebugLog.event(DebugLog.Event.WEB_SCRIPT_FAILED,message.lineNumber())
-                    onFailure(uiText(R.string.web_script_failed))
+                if (usable() && message.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    val asset = when (message.sourceId()) {
+                        "${ASSET_ROOT}terminal.js" -> 1
+                        "${ASSET_ROOT}xterm.js" -> 2
+                        "${ASSET_ROOT}addon-fit.js" -> 3
+                        "${ASSET_ROOT}index.html" -> 4
+                        else -> 0
+                    }
+                    DebugLog.event(DebugLog.Event.WEB_SCRIPT_FAILED, message.lineNumber(), asset)
                 }
                 return true // Never log terminal output or JavaScript payloads.
             }
         }
         addJavascriptInterface(Bridge(), "NativeTerminal")
-        loadUrl("https://appassets.androidplatform.net/assets/terminal/index.html")
+        main.postDelayed(startupTimeout, 15_000)
+        loadUrl("${ASSET_ROOT}index.html")
+    }
+
+    private fun failPage(message: Int) {
+        if (!usable()) return
+        failed = true
+        activeToken = ""
+        main.removeCallbacks(startupTimeout)
+        acknowledgements.values.forEach { it.countDown() }
+        pendingScripts.clear()
+        onFailure(this, uiText(message))
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
@@ -111,10 +146,10 @@ class TerminalView(
     fun font(size: Int) = js("setFont($size)")
     fun copySelection() = js("copySelection()")
     fun snapshot(onResult: (TerminalSnapshot) -> Unit) {
-        if (disposed) return
+        if (!usable()) return
         val token = activeToken
         evaluateJavascript("terminalSnapshot()") { result ->
-            if (disposed || activeToken != token) return@evaluateJavascript
+            if (!usable() || activeToken != token) return@evaluateJavascript
             runCatching {
                 val value = JSONObject(result)
                 TerminalSnapshot(value.getString("text"),value.getBoolean("clipped"),value.getInt("viewportOffset"))
@@ -133,38 +168,54 @@ class TerminalView(
     fun remoteTouch(enabled: Boolean) = js("setRemoteTouch($enabled)")
     fun scrollSensitivity(value: Float) = js("setScrollSensitivity(${ScrollSpeed.normalize(value)})")
     private fun js(code: String) {
-        if(disposed) return
+        if(!usable()) return
         if(pageReady) evaluateJavascript(code,null)
         else if(pendingScripts.size<128) pendingScripts.add(code)
-        else {pendingScripts.clear();onFailure(uiText(R.string.web_init_incomplete))}
+        else failPage(R.string.web_init_incomplete)
     }
 
     /** One SSH chunk is outstanding at a time; xterm acknowledges after parsing it. */
     fun render(bytes: ByteArray, token: String) {
-        if (disposed) throw dev.mtmux.core.MtmuxException(dev.mtmux.core.ErrorCode.TERMINAL_CLOSED)
+        if (!usable()) throw dev.mtmux.core.MtmuxException(dev.mtmux.core.ErrorCode.TERMINAL_CLOSED)
         if (activeToken != token) return
         val id = sequence.incrementAndGet().toString()
         val latch = CountDownLatch(1)
         acknowledgements[id] = latch
         val encoded = Base64.getEncoder().encodeToString(bytes)
-        post {
-            if (activeToken == token) js("receive(${JSONObject.quote(encoded)},${JSONObject.quote(id)},${JSONObject.quote(token)})")
+        main.post {
+            if (usable() && activeToken == token) js("receive(${JSONObject.quote(encoded)},${JSONObject.quote(id)},${JSONObject.quote(token)})")
             else latch.countDown()
         }
         try {
-            if (!latch.await(10, TimeUnit.SECONDS) || disposed) throw AppError(R.string.err_render_timeout)
-            post { if (activeToken == token) onRendered(bytes.size) }
+            if (!latch.await(10, TimeUnit.SECONDS)) {
+                main.post {
+                    if (usable() && activeToken == token) {
+                        DebugLog.event(DebugLog.Event.WEB_RENDER_TIMEOUT)
+                        failPage(R.string.err_render_timeout)
+                    }
+                }
+                throw AppError(R.string.err_render_timeout)
+            }
+            if (!usable()) throw dev.mtmux.core.MtmuxException(dev.mtmux.core.ErrorCode.TERMINAL_CLOSED)
+            post { if (usable() && activeToken == token) onRendered(bytes.size) }
         }
         finally { acknowledgements.remove(id) }
     }
 
     fun dispose() {
+        if (disposed) return
         disposed = true
+        activeToken = ""
+        main.removeCallbacks(startupTimeout)
         acknowledgements.values.forEach { it.countDown() }
         acknowledgements.clear()
         pendingScripts.clear()
         removeJavascriptInterface("NativeTerminal")
         destroy()
+    }
+
+    private companion object {
+        const val ASSET_ROOT = "https://appassets.androidplatform.net/assets/terminal/"
     }
 
     private inner class Bridge {
@@ -203,14 +254,17 @@ class TerminalView(
         }
         @JavascriptInterface fun reading(reading: Boolean) { post { onReading(reading) } }
         @JavascriptInterface fun ready(cols: Int, rows: Int) { post {
-            if(!disposed) {
+            if(usable() && !pageReady) {
+                main.removeCallbacks(startupTimeout)
                 DebugLog.event(DebugLog.Event.WEB_READY,cols,rows)
                 pageReady=true
                 pendingScripts.toList().also {pendingScripts.clear()}.forEach {evaluateJavascript(it,null)}
                 onReady(cols,rows)
             }
         } }
-        @JavascriptInterface fun resize(cols: Int, rows: Int) { post { DebugLog.event(DebugLog.Event.WEB_RESIZE,cols,rows); onResize(cols, rows) } }
+        @JavascriptInterface fun resize(cols: Int, rows: Int) { post {
+            if (usable()) { DebugLog.event(DebugLog.Event.WEB_RESIZE, cols, rows); onResize(cols, rows) }
+        } }
         @JavascriptInterface fun input(token: String, data: String) { post { onInput(token, data) } }
         @JavascriptInterface fun draftInput(token: String, id: String, data: String) { post { onDraftInput(token, id, data) } }
         @JavascriptInterface fun pasteFinished(token: String) { post { onPasteFinished(token) } }

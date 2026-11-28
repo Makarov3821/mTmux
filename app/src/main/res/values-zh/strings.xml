@@ -271,10 +271,11 @@
     <string name="clip_terminal_text">终端文字</string>
     <string name="clip_terminal_selection">终端选区</string>
     <string name="keys_page">快捷键第 %1$d 页，共 %2$d 页</string>
-    <string name="web_load_failed">终端页面加载失败，请关闭并重新打开应用</string>
-    <string name="web_script_failed">终端页面运行异常，请更新 Android System WebView 后重新打开应用</string>
+    <string name="web_load_failed">终端页面加载失败</string>
+    <string name="web_renderer_gone">终端渲染进程已退出</string>
+    <string name="web_reload_terminal">重新加载终端</string>
     <string name="web_snapshot_failed">读取终端文字失败，请稍后重试</string>
-    <string name="web_init_incomplete">终端初始化未完成，请重新打开应用</string>
+    <string name="web_init_incomplete">终端初始化未完成</string>
     <string name="web_selection_copied">已复制选区；终端内容可能含敏感信息</string>
     <string name="web_paste_too_long">文本过长（最多 32 KiB）</string>
     <string name="web_paste_control">文本含控制字符，请删除后再粘贴</string>

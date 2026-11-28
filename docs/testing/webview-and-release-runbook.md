@@ -111,6 +111,13 @@ python3 scripts/test_ssh.py --android --android-variant standard \
 
 脚本自动启动临时 loopback sshd、生成临时密钥、使用专用 tmux socket 并 adb reverse。sshd 已配置 SFTP subsystem，可供远端文件预览集成用例使用。直接运行 Gradle 时需要提供 fixture 参数，并核对每项测试实际执行结果与 skipped 数量。
 
+### 终端报错与渲染恢复
+
+- `TerminalUiTest#terminalConsoleErrorKeepsSshAndOutputWorking` 在已连接的 Android WebView 中触发控制台错误，确认同一个 SSH 连接仍可执行命令并显示输出。诊断只能保留固定字段，不包含控制台原文。
+- `TerminalUiTest#terminalRendererExitAllowsReloadInsideApp` 在专用测试设备上触发真实的 WebView 渲染进程崩溃，确认应用继续运行、旧 WebView 被移除，且“重新加载终端”创建新页面并重连已保存服务器。
+- `WEB_SCRIPT_FAILED` 的 `a` 是行号，`b` 是固定的资源编号：1 为 `terminal.js`，2 为 `xterm.js`，3 为 `addon-fit.js`，4 为 `index.html`，0 为其他来源。该事件本身不关闭 SSH。
+- `WEB_RENDERER_GONE` 的 `a` 为 1 表示崩溃，为 0 表示进程退出。主页面加载失败、页面初始化超时（`WEB_INIT_TIMEOUT`）、输出确认超时（`WEB_RENDER_TIMEOUT`）与渲染进程退出分别记录。
+
 ### 如何判断和复测
 
 - provider 不存在/无效：先解决系统 WebView 安装、启用或镜像问题，不靠修改 xterm 解决。

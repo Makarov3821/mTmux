@@ -2,6 +2,7 @@ package dev.mtmux
 
 import android.annotation.SuppressLint
 import android.view.MotionEvent
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
@@ -61,6 +62,11 @@ fun WideTableDialog(table: WideTable, fontSize: Int, dark: Boolean, palette: App
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
                     webViewClient = object : WebViewClient() {
+                        override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+                            onClose()
+                            return true
+                        }
+
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) = true
                         override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse =
                             loader.shouldInterceptRequest(request.url)
@@ -73,7 +79,7 @@ fun WideTableDialog(table: WideTable, fontSize: Int, dark: Boolean, palette: App
                     loadUrl(page)
                 }
             },
-            onRelease = { it.stopLoading(); it.destroy() },
+            onRelease = { it.destroy() },
             modifier = Modifier.fillMaxWidth().height(height.dp).clip(RoundedCornerShape(12.dp)).testTag("wide-table-content")
         )
     }

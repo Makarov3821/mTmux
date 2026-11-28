@@ -77,6 +77,7 @@ class MainActivity : AppCompatActivity() {
     private var panes by mutableStateOf(emptyList<Pane>())
     private var challenge by mutableStateOf<HostKeyChallenge?>(null)
     private var terminalReady by mutableStateOf(false)
+    private var terminalPageError by mutableStateOf<UiText?>(null)
     /** user@host:port of the live/last connection; null when not connected. Never translated. */
     private var target by mutableStateOf<String?>(null)
     private var targetSession by mutableStateOf<String?>(null)
@@ -453,6 +454,7 @@ class MainActivity : AppCompatActivity() {
         var copySnapshot by remember { mutableStateOf<TerminalSnapshot?>(null) }
         var wideTableJob by remember(wireToken, replyPane) { mutableStateOf<Job?>(null) }
         var wideTable by remember(wireToken, replyPane) { mutableStateOf<WideTable?>(null) }
+        var resumeAfterWebReload by remember { mutableStateOf<TaskConnection?>(null) }
         var preview by remember { mutableStateOf<PreviewRequest?>(null) }
         var externalLink by remember { mutableStateOf<String?>(null) }
         var voiceActive by remember {mutableStateOf(false)}
@@ -518,8 +520,17 @@ class MainActivity : AppCompatActivity() {
             if (profile == null) { status = TerminalStatus(uiText(R.string.err_profile_changed), alert = true); recentTasks = profileStore.recent(); return }
             openTask(profile, selection.task)
         }
+        LaunchedEffect(terminalReady, showConfig, resumeAfterWebReload) {
+            val selection = resumeAfterWebReload
+            if (terminalReady && !showConfig && selection != null) {
+                resumeAfterWebReload = null
+                resumeTask(selection)
+            }
+        }
         fun home() {
             disconnect(TerminalStatus(uiText(R.string.status_returned_home)))
+            terminalPageError = null
+            resumeAfterWebReload = null
             initialHomeRefresh = true; homeRefreshProfileId = activeProfile?.id
             focusManager.clearFocus(force = true); keyboard?.hide(); showConfig = true
         }
@@ -692,7 +703,7 @@ class MainActivity : AppCompatActivity() {
                         AppIconButton(UiSymbol.LATEST,latestLabel,{latest()},Modifier.testTag("terminal-latest"),tone=IconTone.PLAIN,iconSize=20.dp)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp).clipToBounds().onSizeChanged { visibleTerminalHeight = it.height; terminalView?.viewport(it.height / density.density) }.testTag("terminal-panel")) {
-                    AndroidView(factory = { context ->
+                    if (terminalPageError == null) AndroidView(factory = { context ->
                         TerminalView(context,
                             onReady = { c, r -> cols = c; rows = r; terminalReady = true; terminalView?.appearance(currentDark,force=true,palette=currentPalette); terminalView?.scrollSensitivity(scrollSensitivity); terminalView?.font(fontSize); terminalView?.remoteTouch(remoteTouch); terminalView?.viewport(visibleTerminalHeight / density.density) },
                             onResize = { c, r ->
@@ -723,7 +734,16 @@ class MainActivity : AppCompatActivity() {
                                 }
                             },
                             onRendered = { if(renderedBytes==0L) DebugLog.event(DebugLog.Event.FIRST_RENDER,generation.toInt()); renderedBytes += it },
-                            onFailure = { message -> disconnect(TerminalStatus(message)); terminalReady = false },
+                            onFailure = { failedView, message ->
+                                if (terminalView === failedView) {
+                                    terminalReady = false
+                                    terminalPageError = message
+                                    resumeAfterWebReload = null
+                                    directInput.retire()
+                                    keyboard?.hide()
+                                    disconnect(TerminalStatus(message), clear = true)
+                                }
+                            },
                             onPasteFinished = { if (it == wireToken) {pastePending = false; pendingDraft=null} },
                             onNotice = { status = it },
                             onReading = { reading = it },
@@ -732,8 +752,16 @@ class MainActivity : AppCompatActivity() {
                             onOpenLink = {token,uri ->openLink(token,uri)},
                             onSelectWideTable = {token,selection -> selectWideTable(token, selection)}
                         ).also { terminalView = it }
-                    }, update = { it.appearance(dark,palette=palette); it.viewport(visibleTerminalHeight / density.density) }, modifier = Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).requiredHeight(gridHeight).align(Alignment.TopStart).testTag("terminal-webview"))
-                    if (renderedBytes == 0L && !(busy && wireToken.isEmpty() && connectSteps.isNotEmpty()) && !(!busy && wireToken.isEmpty() && connectFailure != null)) {
+                    }, update = { it.appearance(dark,palette=palette); it.viewport(visibleTerminalHeight / density.density) },
+                        onRelease = { released ->
+                            if (terminalView === released) {
+                                terminalView = null
+                                terminalReady = false
+                            }
+                            released.dispose()
+                        },
+                        modifier = Modifier.fillMaxWidth().wrapContentHeight(Alignment.Top, unbounded = true).requiredHeight(gridHeight).align(Alignment.TopStart).testTag("terminal-webview"))
+                    if (terminalPageError == null && renderedBytes == 0L && !(busy && wireToken.isEmpty() && connectSteps.isNotEmpty()) && !(!busy && wireToken.isEmpty() && connectFailure != null)) {
                         Text(
                             stringResource(when {
                                 !terminalReady -> R.string.terminal_placeholder_loading
@@ -770,7 +798,18 @@ class MainActivity : AppCompatActivity() {
                     val disconnectedCard = !busy && wireToken.isEmpty() && connectFailure == null && renderedBytes > 0
                     val idleCard = !busy && wireToken.isEmpty() && connectFailure == null && renderedBytes == 0L && !status.isEmpty
                     if (connectingCard || failedCard) Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background.copy(alpha=.84f)))
+                    val pageError = terminalPageError
                     when {
+                        pageError != null -> FloatingCard(Modifier.align(Alignment.Center).fillMaxWidth().padding(12.dp)) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text(pageError.string(), Modifier.testTag("terminal-page-error"))
+                                PrimaryActionButton(DialogAction(stringResource(R.string.web_reload_terminal), {
+                                    resumeAfterWebReload = reconnectTarget
+                                    terminalPageError = null
+                                    status = TerminalStatus.NONE
+                                }, "reload-terminal"), Modifier.fillMaxWidth())
+                            }
+                        }
                         connectingCard || failedCard -> FloatingCard(Modifier.align(Alignment.Center).fillMaxWidth().padding(horizontal=2.dp).testTag("connection-card")) {
                             Column(Modifier.padding(start=18.dp,end=18.dp,top=18.dp,bottom=12.dp)) {
                                 val failure = connectFailure

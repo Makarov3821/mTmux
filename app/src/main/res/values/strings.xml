@@ -274,10 +274,11 @@
     <string name="clip_terminal_text">Terminal text</string>
     <string name="clip_terminal_selection">Terminal selection</string>
     <string name="keys_page">Shortcut keys page %1$d of %2$d</string>
-    <string name="web_load_failed">The terminal page failed to load. Close and reopen the app.</string>
-    <string name="web_script_failed">The terminal page hit an error. Update Android System WebView and reopen the app.</string>
+    <string name="web_load_failed">Could not load the terminal page</string>
+    <string name="web_renderer_gone">The terminal renderer exited</string>
+    <string name="web_reload_terminal">Reload terminal</string>
     <string name="web_snapshot_failed">Could not read terminal text. Try again later.</string>
-    <string name="web_init_incomplete">Terminal initialization did not finish. Reopen the app.</string>
+    <string name="web_init_incomplete">Terminal initialization did not finish</string>
     <string name="web_selection_copied">Selection copied; terminal content may be sensitive</string>
     <string name="web_paste_too_long">Text too long (max 32 KiB)</string>
     <string name="web_paste_control">Text contains control characters; remove them before pasting</string>

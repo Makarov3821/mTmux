@@ -1528,6 +1528,66 @@ class TerminalUiTest {
         return view
     }
 
+    @Test fun terminalConsoleErrorKeepsSshAndOutputWorking() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.containsKey("fixturePort"))
+        val view = connectFixtureShell(args)
+        val token = evaluate(view, "connectionToken")
+        evaluate(view, "console.error('mtmux-console-test-payload')")
+        assertEquals(token, evaluate(view, "connectionToken"))
+        draftNode().performTextInput("printf '%s%s\\n' 'MTMUX_RENDER' '_ALIVE'")
+        sendEditor()
+        compose.waitUntil(15000) { evaluate(view, "terminalSnapshot().text").contains("MTMUX_RENDER_ALIVE") }
+        assertEquals(token, evaluate(view, "connectionToken"))
+        compose.onNodeWithTag("terminal-page-error").assertDoesNotExist()
+        val diagnostics = DebugLog.snapshot().toString(Charsets.UTF_8)
+        assertTrue(diagnostics.contains("WEB_SCRIPT_FAILED"))
+        assertFalse(diagnostics.contains("mtmux-console-test-payload"))
+        disconnectFixture()
+    }
+
+    @Test fun terminalRendererExitAllowsReloadInsideApp() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.containsKey("fixturePort"))
+        val store = ServerProfiles(compose.activity)
+        val profile = ServerProfile(name = "Renderer recovery", host = "127.0.0.1",
+            port = args.getString("fixturePort")!!.toInt(), user = args.getString("fixtureUser")!!,
+            path = args.getString("fixtureTmux")!!, keyAuthentication = true)
+        store.save(profile, SavedCredentials("", Base64.getDecoder().decode(args.getString("fixtureKey")), ""))
+        ServerCache(compose.activity).markAttempt(profile)
+        compose.activity.getSharedPreferences("host-pins", 0).edit()
+            .putString(profile.trustEndpoint(), args.getString("fixtureHostKey")).commit()
+        try {
+            compose.activityRule.scenario.recreate()
+            compose.onNodeWithTag("ssh-${profile.id}").performClick()
+            compose.waitUntil(15000) { compose.onAllNodesWithTag("terminal-webview").fetchSemanticsNodes().isNotEmpty() }
+            val original = terminal()
+            compose.waitUntil(30000) { evaluate(original, "typeof connected !== 'undefined' && connected") == "true" }
+            val token = evaluate(original, "connectionToken")
+            // Android's diagnostic URL crashes the real WebView renderer.
+            compose.runOnUiThread { original.loadUrl("chrome://crash") }
+            compose.waitUntil(15000) {
+                compose.onAllNodesWithTag("terminal-page-error").fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNodeWithTag("terminal-page-error").assertTextEquals("终端渲染进程已退出")
+            compose.onNodeWithTag("terminal-webview").assertDoesNotExist()
+            compose.onNodeWithTag("reload-terminal").performClick()
+            compose.onNodeWithTag("terminal-page-error").assertDoesNotExist()
+            compose.waitUntil(15000) { compose.onAllNodesWithTag("terminal-webview").fetchSemanticsNodes().isNotEmpty() }
+            val replacement = terminal()
+            assertNotSame(original, replacement)
+            compose.waitUntil(30000) { evaluate(replacement, "typeof connected !== 'undefined' && connected") == "true" }
+            assertNotEquals(token, evaluate(replacement, "connectionToken"))
+            draftNode().performTextInput("printf '%s%s\\n' 'MTMUX_RELOADED' '_ALIVE'")
+            sendEditor()
+            compose.waitUntil(15000) { evaluate(replacement, "terminalSnapshot().text").contains("MTMUX_RELOADED_ALIVE") }
+            assertTrue(DebugLog.snapshot().toString(Charsets.UTF_8).contains("WEB_RENDERER_GONE a=1"))
+        } finally {
+            disconnectFixture()
+            store.delete(profile.id)
+        }
+    }
+
     @Test fun remoteDisconnectPreservesOutputAndMarksItAsHistory() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.containsKey("fixturePort"))
