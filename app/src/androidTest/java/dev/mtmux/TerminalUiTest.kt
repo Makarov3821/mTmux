@@ -1289,6 +1289,7 @@ class TerminalUiTest {
             row("来源" to 4, "收录" to 4, "不收" to 4),
             border("├", "┼", "┤"),
             row("USPTO-30K" to 9, "普通分子" to 8, "RIGHT-MOST" to 10),
+            row("文档" to 4, "wide-table.md" to 13, " " to 1),
             border("└", "┴", "┘")
         )
         controller.connect(login)
@@ -1300,7 +1301,9 @@ class TerminalUiTest {
             }
             val drawing = lines.joinToString("\n", prefix = "Report\n", postfix = "\n" + "\n".repeat(24)) { "  $it" }
             val print = "printf '%s' " + quote(drawing) + "; exec sleep 120"
-            val (session, pane) = remote("$tmux new-session -d -P -F '#{session_id} #{pane_id}' -s wide-table -x 110 -y 24 " +
+            val folder = quote(path.substringBeforeLast('/'))
+            remote("printf '# Table link\\n' > $folder/wide-table.md")
+            val (session, pane) = remote("$tmux new-session -d -P -F '#{session_id} #{pane_id}' -s wide-table -x 110 -y 24 -c $folder " +
                 quote(print)).split(' ')
             val paneTarget = quote(pane)
             remote("$tmux resize-window -t $paneTarget -x 110 -y 24")
@@ -1321,33 +1324,53 @@ class TerminalUiTest {
             remote("$tmux set-window-option -t $paneTarget window-size latest")
             compose.waitUntil(10000) { remote("$tmux display-message -p -t $paneTarget '#{pane_width}'") == columns.toString() }
             remote("$tmux copy-mode -t $paneTarget && $tmux send-keys -t $paneTarget -X history-top")
-            val positionScript = """
+            fun positionScript(marker: String, excluded: String = "") = """
                 (() => {
                   const buffer = terminal.buffer.active;
+                  const marker = ${org.json.JSONObject.quote(marker)};
+                  const excluded = ${org.json.JSONObject.quote(excluded)};
                   for (let row = 1; row < terminal.rows; row++) {
-                    const content = buffer.getLine(buffer.viewportY + row)?.translateToString(true);
-                    if (!content || !content.includes('RIGHT-MOST') || content.includes('USPTO-30K')) continue;
+                    const line = buffer.getLine(buffer.viewportY + row);
+                    if (!line || (excluded && line.translateToString(true).includes(excluded))) continue;
+                    let column = 0;
+                    while (column < terminal.cols && !line.translateToString(false, column).startsWith(marker)) column++;
+                    if (column === terminal.cols) continue;
                     const bounds = document.querySelector('.xterm-screen').getBoundingClientRect();
-                    return { x: (bounds.left + bounds.width / 3) * devicePixelRatio,
+                    return { x: (bounds.left + (column + 1.5) * bounds.width / terminal.cols) * devicePixelRatio,
                       y: (bounds.top + (row + 0.5) * bounds.height / terminal.rows) * devicePixelRatio };
                   }
                   return null;
                 })()
             """.trimIndent()
             try {
-                compose.waitUntil(15000) { evaluate(view, positionScript) != "null" }
+                compose.waitUntil(15000) { evaluate(view, positionScript("RIGHT-MOST", "USPTO-30K")) != "null" }
             } catch (failure: ComposeTimeoutException) {
                 throw AssertionError("Wrapped border missing on screen. columns=$columns, screen=" +
                     evaluate(view, "terminalSnapshot().text"), failure)
             }
             val before = remote("$tmux display-message -p -t $paneTarget '#{pane_width}:#{pane_mode}:#{scroll_position}'")
-            openTools()
-            compose.onNodeWithTag("select-wide-table").performScrollTo().performClick()
-            compose.waitUntil(10000) { evaluate(view, "selectingWideTable") == "true" }
-            val position = org.json.JSONObject(evaluate(view, positionScript))
-            compose.onNodeWithTag("terminal-webview").performTouchInput {
-                click(androidx.compose.ui.geometry.Offset(position.getDouble("x").toFloat(), position.getDouble("y").toFloat()))
+            fun tap(position: org.json.JSONObject) {
+                compose.onNodeWithTag("terminal-webview").performTouchInput {
+                    click(androidx.compose.ui.geometry.Offset(position.getDouble("x").toFloat(), position.getDouble("y").toFloat()))
+                }
             }
+            val linkPosition = org.json.JSONObject(evaluate(view, positionScript("wide-table.md")))
+            val linkHit = "fileLinks.hit(${linkPosition.getDouble("x")} / devicePixelRatio," +
+                " ${linkPosition.getDouble("y")} / devicePixelRatio)?.uri"
+            compose.waitUntil(5000) { evaluate(view, linkHit) == "\"wide-table.md\"" }
+            tap(linkPosition)
+            try {
+                compose.waitUntil(15000) { compose.onAllNodesWithTag("preview-webview").fetchSemanticsNodes().isNotEmpty() }
+            } catch (failure: ComposeTimeoutException) {
+                val dialog = compose.onAllNodesWithTag("file-preview").fetchSemanticsNodes().isNotEmpty()
+                val cwd = remote("$tmux display-message -p -t $paneTarget '#{pane_current_path}'")
+                throw AssertionError("Markdown preview did not load. dialog=$dialog, cwd=$cwd, hit=" +
+                    evaluate(view, linkHit), failure)
+            }
+            compose.onNodeWithTag("wide-table-content").assertDoesNotExist()
+            compose.onNodeWithContentDescription(compose.activity.getString(R.string.common_close)).performClick()
+            val position = org.json.JSONObject(evaluate(view, positionScript("RIGHT-MOST", "USPTO-30K")))
+            tap(position)
             var preview: WebView? = null
             try {
                 compose.waitUntil(15000) {
@@ -1360,8 +1383,10 @@ class TerminalUiTest {
                 throw AssertionError("Wide table did not open. Client rows=$rows, pane=$info, tap=$position", failure)
             }
             val content = requireNotNull(preview)
-            compose.waitUntil(15000) { evaluate(content, "document.getElementById('viewport')?.dataset.ready") == "\"true\"" }
-            assertEquals("true", evaluate(content, "document.getElementById('grid').textContent.includes('RIGHT-MOST')"))
+            compose.waitUntil(15000) {
+                evaluate(content, "document.getElementById('viewport')?.dataset.ready === 'true' && " +
+                    "document.getElementById('grid').textContent.includes('RIGHT-MOST')") == "true"
+            }
             compose.runOnUiThread {
                 assertFalse(ViewCompat.getRootWindowInsets(view)?.isVisible(WindowInsetsCompat.Type.ime()) == true)
             }

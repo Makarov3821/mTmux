@@ -92,9 +92,9 @@ class TerminalView(
         return handled
     }
 
-    fun connection(token: String) {
+    fun connection(token: String, wideTablesAvailable: Boolean = false) {
         activeToken = token
-        js("setConnection(${JSONObject.quote(token)})")
+        js("setConnection(${JSONObject.quote(token)},$wideTablesAvailable)")
     }
     fun resetScreen() = js("resetTerminal()")
     fun paste(text: String, token: String) = js("pasteDraft(${JSONObject.quote(text)},${JSONObject.quote(token)})")
@@ -110,7 +110,6 @@ class TerminalView(
     }
     fun font(size: Int) = js("setFont($size)")
     fun copySelection() = js("copySelection()")
-    fun selectWideTable(enabled: Boolean) = js("setWideTableSelection($enabled)")
     fun snapshot(onResult: (TerminalSnapshot) -> Unit) {
         if (disposed) return
         val token = activeToken
