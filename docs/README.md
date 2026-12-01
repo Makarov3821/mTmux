@@ -1,7 +1,10 @@
 # 文档目录
 
+![mTmux 图标](assets/mtmux-icon-dark.png)
+
 ## 使用产品
 
+- [产品演示（90 秒，MP4）](assets/mtmux-promo.mp4)
 - 使用指南：[中文](usage-zh.md) · [English](usage-en.md)。安装、服务器与跳板、tmux Doctor、终端、语音、文件预览和问题反馈。
 - [隐私与安全说明](privacy-and-security.md)：凭据、主机指纹、输入与缓存、日志和截图设置。
 - [版本变化](../CHANGELOG.md)：面向用户的逐版本变化。

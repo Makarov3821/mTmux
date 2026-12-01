@@ -1,5 +1,7 @@
 # mTmux
 
+![mTmux icon](docs/assets/mtmux-icon-dark.png)
+
 [English](README.md) · [简体中文](README_zh.md)
 
 Keep working in your remote terminal from your phone.
@@ -7,6 +9,12 @@ Keep working in your remote terminal from your phone.
 mTmux is an Android client for SSH and tmux workflows. When you are away from your computer, connect to remote sessions, check task output, reply to terminal agents, and view the documents and images they generate.
 
 [Download APK](https://github.com/Makarov3821/mTmux/releases/latest) · [User guide](docs/usage-en.md) · [Changelog](CHANGELOG.md)
+
+## Product demo
+
+[![mTmux home screen and new app icon](docs/assets/mtmux-promo-cover.jpg)](docs/assets/mtmux-promo.mp4)
+
+[Watch the 90-second demo (MP4)](docs/assets/mtmux-promo.mp4)
 
 ## Who it is for
 
@@ -16,9 +24,9 @@ mTmux is an Android client for SSH and tmux workflows. When you are away from yo
 
 ## Features
 
-- **Server and session management**: Group and search servers, view tmux sessions and task status, and join an existing session or create a new terminal.
+- **Server and session management**: Group and search servers, check task status, open a tmux session or pane, and create new sessions from your phone.
 - **Mobile terminal controls**: Direct keyboard input, touch scrolling, Ctrl / Shift / Alt combinations, function keys, and quick replies.
-- **Document and image previews**: Tap Markdown, HTML, and common image paths in the terminal to open them. Images support zooming and panning.
+- **Previews**: Tap Markdown, HTML, or image paths to open them, and zoom and pan images. Tap a wide table in tmux history to scroll across it in a separate preview.
 - **Offline speech input**: The voice build transcribes Chinese and English speech. Review and edit the result, then send it to the terminal.
 - **Connection and environment setup**: Password and private-key authentication, multiple jump hosts, and tmux Doctor to check the server environment.
 

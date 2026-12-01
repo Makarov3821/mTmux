@@ -1,6 +1,7 @@
 package dev.mtmux
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
@@ -18,6 +19,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -36,7 +38,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontWeight
@@ -369,12 +370,9 @@ enum class RouteState { NORMAL, DONE, CURRENT, FAILED }
     }
 }
 
-/** Brand mark: rounded tile with the terminal glyph. */
 @Composable fun BrandMark(size: Dp = 30.dp) {
-    val primary = MaterialTheme.colorScheme.primary
-    Box(Modifier.size(size).background(Brush.linearGradient(listOf(primary.copy(alpha = .78f), primary)), RoundedCornerShape(size * .3f)), contentAlignment = Alignment.Center) {
-        AppIcon(UiSymbol.TERMINAL, modifier = Modifier.size(size * .6f), tint = MaterialTheme.colorScheme.onPrimary)
-    }
+    val icon = if (isDarkScheme()) R.drawable.brand_dark else R.drawable.brand_light
+    Image(painterResource(icon), contentDescription = null, modifier = Modifier.size(size))
 }
 
 @Composable fun ScrollSpeedControl(value: Float, onChange: (Float) -> Unit, tag: String) {

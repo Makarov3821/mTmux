@@ -1,5 +1,7 @@
 # mTmux
 
+![mTmux 图标](docs/assets/mtmux-icon-dark.png)
+
 [English](README.md) · [简体中文](README_zh.md)
 
 在手机上继续你的远端终端工作。
@@ -7,6 +9,12 @@
 mTmux 是面向 SSH 与 tmux 工作流的 Android 客户端。离开电脑后，你可以在手机上接入远端会话，查看任务输出、回复终端 Agent，并阅读它生成的文档和图片。
 
 [下载 APK](https://github.com/Makarov3821/mTmux/releases/latest) · [使用指南](docs/usage-zh.md) · [版本变化](CHANGELOG.md)
+
+## 产品演示
+
+[![mTmux 首页和新图标](docs/assets/mtmux-promo-cover.jpg)](docs/assets/mtmux-promo.mp4)
+
+[观看 90 秒演示（MP4）](docs/assets/mtmux-promo.mp4)
 
 ## 适合谁
 
@@ -16,9 +24,9 @@ mTmux 是面向 SSH 与 tmux 工作流的 Android 客户端。离开电脑后，
 
 ## 主要特色
 
-- **服务器与会话管理**：分组、搜索服务器，查看 tmux 会话和任务状态，直接进入已有会话或新建终端。
+- **服务器与会话管理**：分组、搜索服务器，查看任务状态，在手机上进入指定的 tmux 会话或窗格，也可以新建会话。
 - **适合手机的终端操作**：直接键盘输入、触屏滚动、Ctrl／Shift／Alt 组合键、功能键和快捷回复。
-- **文档与图片预览**：在终端中点击 Markdown、HTML 和常见图片路径即可查看，图片支持缩放和拖动。
+- **预览**：在终端中点击 Markdown、HTML 或图片路径即可查看，图片支持缩放和拖动。点击 tmux 历史中的宽表，可在浮窗中横向浏览。
 - **离线语音输入**：voice 版支持中英文语音转写，转写结果可编辑后直接发送。
 - **连接与环境配置**：支持密码、私钥和多级跳板，并提供 tmux Doctor 检查服务器环境。
 
