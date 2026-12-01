@@ -12,9 +12,9 @@ mTmux 是面向 SSH 与 tmux 工作流的 Android 客户端。离开电脑后，
 
 ## 产品演示
 
-[![mTmux 首页和新图标](docs/assets/mtmux-promo-cover.jpg)](docs/assets/mtmux-promo.mp4)
+[![在哔哩哔哩观看 mTmux 演示](docs/assets/mtmux-promo-cover.jpg)](https://www.bilibili.com/video/BV1VV1vznEKQ/)
 
-[观看 90 秒演示（MP4）](docs/assets/mtmux-promo.mp4)
+[在哔哩哔哩观看 90 秒演示](https://www.bilibili.com/video/BV1VV1vznEKQ/)
 
 ## 适合谁
 

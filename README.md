@@ -12,9 +12,9 @@ mTmux is an Android client for SSH and tmux workflows. When you are away from yo
 
 ## Product demo
 
-[![mTmux home screen and new app icon](docs/assets/mtmux-promo-cover.jpg)](docs/assets/mtmux-promo.mp4)
+[![Watch the mTmux demo on Bilibili](docs/assets/mtmux-promo-cover.jpg)](https://www.bilibili.com/video/BV1VV1vznEKQ/)
 
-[Watch the 90-second demo (MP4)](docs/assets/mtmux-promo.mp4)
+[Watch the 90-second demo on Bilibili](https://www.bilibili.com/video/BV1VV1vznEKQ/)
 
 ## Who it is for
 
