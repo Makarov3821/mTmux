@@ -2,6 +2,7 @@ package dev.mtmux
 
 import android.app.Application
 import android.content.Context
+import android.content.res.Configuration
 import android.os.Build
 import dev.mtmux.core.DiagnosticJournal
 import dev.mtmux.core.ConnectProgress
@@ -13,7 +14,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
 class MtmuxApplication : Application() {
+    internal val desktopShortcut by lazy { DesktopShortcut(this) }
+
     override fun onCreate() { super.onCreate(); DebugLog.start(this) }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        desktopShortcut.sync()
+    }
 }
 
 /** No arbitrary payload API: neither credentials nor terminal/clipboard/SSH text can enter logs. */

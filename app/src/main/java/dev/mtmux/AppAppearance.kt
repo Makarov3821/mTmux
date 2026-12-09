@@ -1,6 +1,7 @@
 package dev.mtmux
 
 import android.content.Context
+import androidx.core.content.edit
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,7 +27,13 @@ import org.json.JSONObject
 
 enum class AppAppearance(@androidx.annotation.StringRes val label: Int) { SYSTEM(R.string.follow_system), LIGHT(R.string.theme_light), DARK(R.string.theme_dark);
     fun dark(systemDark: Boolean) = this == DARK || (this == SYSTEM && systemDark)
-    companion object { fun read(value: String?) = entries.firstOrNull { it.name == value } ?: DARK }
+    internal fun save(context: Context) = context.getSharedPreferences("terminal-settings", 0).edit { putString(KEY, name) }
+
+    companion object {
+        private const val KEY = "appearance"
+        fun read(value: String?) = entries.firstOrNull { it.name == value } ?: DARK
+        internal fun saved(context: Context) = read(context.getSharedPreferences("terminal-settings", 0).getString(KEY, null))
+    }
 }
 
 enum class AppPalette(val label: String) {

@@ -197,6 +197,9 @@
     <string name="settings_project">Project repository</string>
     <string name="settings_issues">Report an issue</string>
     <string name="settings_appearance">Appearance</string>
+    <string name="settings_desktop_shortcut">Home screen shortcut</string>
+    <string name="settings_desktop_shortcut_add">Add</string>
+    <string name="settings_desktop_shortcut_failed">Couldn’t add the home screen shortcut</string>
     <string name="settings_ssh_retention">SSH connection retention</string>
     <string name="ssh_retention_none">None</string>
     <string name="ssh_retention_few">Few</string>

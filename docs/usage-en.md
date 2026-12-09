@@ -44,6 +44,10 @@ On startup or when returning to the home screen from the background, automatic r
 
 Task colors reflect the most recent refresh: red may need attention, yellow indicates activity, green indicates completion or readiness, and gray means unknown, expired, or a refresh failure. These are estimates based on terminal titles and output, rather than live updates. Refresh manually to get a new snapshot.
 
+## Home screen shortcut
+
+Go to **Settings → Appearance → Home screen shortcut**, select **Add**, and confirm in Android's prompt. The pinned shortcut follows the app's light, dark, or system appearance setting. Your launcher controls its placement, badge, and refresh timing. If Android has stopped the app process, the shortcut catches up with system appearance changes the next time you open mTmux. The launcher manages the regular app icon.
+
 ## tmux Doctor
 
 Run Doctor after saving and verifying a server, or rerun it from the server's three-dot menu. The report lists checks for SSH, the tmux version, session access, mouse support, history, and other environment settings.

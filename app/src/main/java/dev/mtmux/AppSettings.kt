@@ -31,6 +31,7 @@ import dev.mtmux.core.WarmConnectionPool
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal=4.dp)) {
             BentoCard(title=stringResource(R.string.settings_appearance)) {
                 SegmentedChoice(AppAppearance.entries,appearance,{stringResource(it.label)},{"theme-${it.name}"},onAppearance)
+                DesktopShortcutSetting()
                 PaletteSettings(palette,onPalette)
                 HorizontalDivider(color=MaterialTheme.colorScheme.outlineVariant)
                 LanguageSettings()

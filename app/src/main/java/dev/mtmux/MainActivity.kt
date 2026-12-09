@@ -58,6 +58,7 @@ import java.util.concurrent.TimeUnit
 internal data class ConnectStep(val label: UiText, val state: StepState, val millis: Long? = null)
 
 class MainActivity : AppCompatActivity() {
+    private val desktopShortcut get() = (application as MtmuxApplication).desktopShortcut
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val writer = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(64))
     private data class WriteTarget(val connection: SshClient, val epoch: Long, val token: String,
@@ -182,7 +183,14 @@ class MainActivity : AppCompatActivity() {
         status = message
     }
 
-    override fun onResume() { super.onResume(); warmConnections.setActive(true); capturePaused = false; updateCapturePolicy(); DebugLog.event(DebugLog.Event.RESUME) }
+    override fun onResume() {
+        super.onResume()
+        warmConnections.setActive(true)
+        capturePaused = false
+        updateCapturePolicy()
+        desktopShortcut.sync()
+        DebugLog.event(DebugLog.Event.RESUME)
+    }
     override fun onPause() {
         capturePaused = true
         updateCapturePolicy()
@@ -412,7 +420,7 @@ class MainActivity : AppCompatActivity() {
     @Composable private fun App() {
         val profileStore = remember { ServerProfiles(this) }
         val terminalPreferences = remember { getSharedPreferences("terminal-settings", MODE_PRIVATE) }
-        var appearance by remember { mutableStateOf(AppAppearance.read(terminalPreferences.getString("appearance",null))) }
+        var appearance by remember { mutableStateOf(AppAppearance.saved(this)) }
         var palette by remember { mutableStateOf(AppPalette.saved(this)) }
         val dark=appearance.dark(isSystemInDarkTheme())
         val currentDark by rememberUpdatedState(dark)
@@ -902,7 +910,11 @@ class MainActivity : AppCompatActivity() {
                 if (showConfig) {
                     ServerHome(warmConnections=warmConnections, openSettings=reopenSettings, privacyDisplay=privacyDisplay, onPrivacyDisplay=::changePrivacyDisplay, refreshOnEntry = initialHomeRefresh, refreshProfileOnEntry = homeRefreshProfileId, onEntryHandled = { initialHomeRefresh = false; homeRefreshProfileId = null; reopenSettings = false }, onOpen = { profile, task, handedOff ->
                         openTask(profile, task, handedOff)
-                    }, appearance=appearance,onAppearance={appearance=it;terminalPreferences.edit {putString("appearance",it.name)}},
+                    }, appearance=appearance,onAppearance={
+                        appearance=it
+                        it.save(this)
+                        desktopShortcut.sync()
+                    },
                         palette=palette,onPalette={palette=it;terminalPreferences.edit {putString("palette",it.name)}},
                         onPreferences = { font, speed, touch ->
                         fontSize=font;scrollSensitivity=speed;remoteTouch=touch

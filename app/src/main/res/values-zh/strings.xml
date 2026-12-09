@@ -194,6 +194,9 @@
     <string name="settings_project">项目地址</string>
     <string name="settings_issues">问题反馈</string>
     <string name="settings_appearance">外观</string>
+    <string name="settings_desktop_shortcut">桌面快捷方式</string>
+    <string name="settings_desktop_shortcut_add">添加</string>
+    <string name="settings_desktop_shortcut_failed">无法添加桌面快捷方式</string>
     <string name="settings_ssh_retention">SSH 连接保留</string>
     <string name="ssh_retention_none">无</string>
     <string name="ssh_retention_few">少</string>
