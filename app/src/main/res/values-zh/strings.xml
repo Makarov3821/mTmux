@@ -37,7 +37,7 @@
     <string name="err_cancelled">连接已取消</string>
     <string name="err_not_connected">SSH 未连接</string>
     <string name="err_remote_timeout">远端命令超时</string>
-    <string name="err_remote_output_limit">远端元数据超出限制</string>
+    <string name="err_remote_output_limit">远端输出超出限制</string>
     <string name="err_tmux_unavailable">tmux 未安装、不可执行或不在 PATH；请检查绝对路径</string>
     <string name="err_tmux_discovery_failed">tmux 发现失败；请检查是否已有会话、socket 或权限</string>
     <string name="err_too_many_panes">pane 数量超过当前上限 256</string>

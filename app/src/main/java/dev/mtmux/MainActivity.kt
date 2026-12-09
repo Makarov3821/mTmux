@@ -336,8 +336,8 @@ class MainActivity : AppCompatActivity() {
                             }
                         }
                         binding = prepared?.binding
-                        connection.openTerminal(binding?.let { Tmux.resume(it, path) }, cols, rows)
-                        binding?.let { connection.verifyResume(it, path) }
+                        if (prepared == null) connection.openTerminal(null, cols, rows)
+                        else connection.openTmuxTerminal(prepared.binding, path, cols, rows)
                         listOfNotNull(prepared?.pane)
                     }
                 }

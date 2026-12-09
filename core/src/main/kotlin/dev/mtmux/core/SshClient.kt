@@ -4,9 +4,14 @@ import com.jcraft.jsch.ChannelExec
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.io.OutputStream
 import java.io.InputStream
+import java.io.PipedInputStream
+import java.io.PipedOutputStream
+import java.io.SequenceInputStream
 
 /** Credentials are memory-only in P0. Never include this object in logs. */
 class Login(
@@ -232,7 +237,30 @@ class SshClient(private val pins: PinStore, private val confirmUnknownHost: ((Ho
     fun createTmuxSession(name: String, path: String): TmuxSessionCreation.Created =
         TmuxSessionCreation.parse(exec(TmuxSessionCreation.command(name, path)))
 
-    fun openTerminal(command: String?, cols: Int, rows: Int): Long = measured(ConnectionPhase.TERMINAL_OPEN) {
+    fun openTerminal(command: String?, cols: Int, rows: Int): Long {
+        startTerminal(command, cols, rows, null)
+        return synchronized(stateLock) { checkActive(); epoch.open() }
+    }
+
+    fun openTmuxTerminal(binding: PaneBinding, path: String, cols: Int, rows: Int): Long {
+        val startup = TerminalStartupOutput()
+        try {
+            startTerminal(Tmux.resume(binding, path), cols, rows, startup)
+            verifyResume(binding, path)
+            val stream = startup.verifiedInput()
+            return synchronized(stateLock) {
+                checkActive()
+                input = stream
+                epoch.open()
+            }
+        } catch (error: Exception) {
+            close()
+            if (startup.overflow) throw MtmuxException(ErrorCode.REMOTE_OUTPUT_LIMIT, error)
+            throw error
+        }
+    }
+
+    private fun startTerminal(command: String?, cols: Int, rows: Int, startup: TerminalStartupOutput?) = measured(ConnectionPhase.TERMINAL_OPEN) {
         checkActive()
         val connection = session ?: fail(ErrorCode.NOT_CONNECTED)
         val channel: com.jcraft.jsch.Channel = if (command == null) {
@@ -246,12 +274,16 @@ class SshClient(private val pins: PinStore, private val confirmUnknownHost: ((Ho
                 setPtyType("xterm-256color", cols, rows, 0, 0)
             }
         }
-        synchronized(stateLock) { checkActive(); terminal = channel }
-        input = channel.inputStream
-        output = channel.outputStream
+        synchronized(stateLock) {
+            checkActive()
+            terminal = channel
+            if (startup == null) input = channel.inputStream
+            else channel.setOutputStream(startup)
+            output = channel.outputStream
+        }
         checkActive()
         channel.connect(10_000)
-        synchronized(stateLock) { checkActive(); epoch.open() }
+        checkActive()
     }
 
     /** Runs on an IO thread. The consumer must apply bounded backpressure. */
@@ -345,6 +377,41 @@ class SshClient(private val pins: PinStore, private val confirmUnknownHost: ((Ho
         }
         previous.first.forEach { runCatching { it.disconnect() } }
         previous.second.reversed().forEach { runCatching { it.disconnect() } }
+    }
+}
+
+/** SSH must keep dispatching replies while the tmux pane is being verified. */
+private class TerminalStartupOutput : OutputStream() {
+    private val input = PipedInputStream(32 * 1024)
+    private val output = PipedOutputStream(input)
+    private var pending: ByteArrayOutputStream? = ByteArrayOutputStream()
+    @Volatile var overflow = false
+        private set
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        synchronized(this) {
+            pending?.let { buffer ->
+                if (length > 1024 * 1024 - buffer.size()) {
+                    overflow = true
+                    throw IOException("tmux startup output exceeded its buffer")
+                }
+                buffer.write(bytes, offset, length)
+                return
+            }
+        }
+        // Live output can wait for the terminal reader without holding the startup lock.
+        output.write(bytes, offset, length)
+    }
+
+    override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
+    override fun flush() = output.flush()
+    override fun close() = output.close()
+
+    @Synchronized fun verifiedInput(): InputStream {
+        ensure(!overflow, ErrorCode.REMOTE_OUTPUT_LIMIT)
+        val bytes = checkNotNull(pending).toByteArray()
+        pending = null
+        return SequenceInputStream(ByteArrayInputStream(bytes), input)
     }
 }
 

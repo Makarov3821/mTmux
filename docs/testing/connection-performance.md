@@ -41,10 +41,16 @@
 | `TMUX_STATUS` | 一批 pane 状态读取 |
 | `CHANNEL_OPEN` / `COMMAND_WAIT` | 命令通道打开 / 等待命令结束 |
 | `TERMINAL_OPEN` / `TMUX_VERIFY` | 打开 PTY / 接入后身份校验 |
-| `FIRST_BYTE` / `FIRST_RENDER` | 开始读取到首批字节 / xterm 首批输出解析完成（不是屏幕像素绘制时间） |
+| `FIRST_BYTE` / `FIRST_RENDER` | 校验完成后首次读取输出 / xterm 首批输出解析完成 |
 | `CANCEL_REQUEST` / `CONNECTION_CANCELLED` | 请求取消 / 旧连接协程完成取消收尾 |
 
 跳板之后的 hop 连接本地转发端口，所以其 `DNS/TCP_CONNECT` 不是远端目标的 DNS/TCP 细分耗时。由跳板访问下一台服务器、转发建立及目标 banner 等等待可能体现在该 hop 的 `SERVER_BANNER` 中。主机地址、原始库日志、命令、stdout/stderr、凭据和终端正文均不写入日志。
+
+## tmux 首屏与窗格校验
+
+日志中的 `TERMINAL_OPEN` 成功后若紧接着出现约 10 秒的 `TMUX_VERIFY` 通道超时，可以用已有桌面客户端的宽窗口和颜色密集的首屏复现。校验和终端流量共享同一条 SSH 连接，校验期间先在内存接收最多 1 MiB 的终端输出。窗格身份校验通过才按原顺序交给终端并启用输入，超限或校验失败会结束本次连接。
+
+`SshIntegrationTest` 用真实 SSH 和两个 tmux 客户端检查大首屏、准确窗格身份及后续输入。在本地运行 `python3 scripts/test_ssh.py`，从测试报告查看 `large tmux redraw does not block verification and reaches the terminal in order`。
 
 ## 0.8.1 历史验证和限制
 

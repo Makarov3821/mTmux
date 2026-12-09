@@ -40,7 +40,7 @@
     <string name="err_cancelled">Connection cancelled.</string>
     <string name="err_not_connected">SSH is not connected.</string>
     <string name="err_remote_timeout">Remote command timed out.</string>
-    <string name="err_remote_output_limit">Remote metadata exceeded the limit.</string>
+    <string name="err_remote_output_limit">Remote output exceeded the limit.</string>
     <string name="err_tmux_unavailable">tmux is not installed, not executable or not on PATH. Check the absolute path.</string>
     <string name="err_tmux_discovery_failed">tmux discovery failed. Check for existing sessions, the socket or permissions.</string>
     <string name="err_too_many_panes">More panes than the current limit of 256.</string>

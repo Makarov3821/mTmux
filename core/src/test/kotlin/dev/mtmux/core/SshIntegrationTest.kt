@@ -2,9 +2,11 @@ package dev.mtmux.core
 
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 import kotlin.test.*
 
@@ -324,14 +326,19 @@ class SshIntegrationTest {
                 assertNotEquals(original.pane, control.bindPane(session, path).pane)
                 trusted().use { phone ->
                     phone.connect(login)
-                    phone.verifyResume(original, path)
-                    phone.openTerminal(Tmux.resume(original, path), 80, 24)
+                    phone.openTmuxTerminal(original, path, 80, 24)
                     repeat(50) { if (control.bindPane(session, path) != original) Thread.sleep(20) }
                     assertEquals(original, control.bindPane(session, path))
                     assertTrue(control.exec(Tmux.history(original.pane, path)).output.isBlank())
                 }
                 control.exec("$tmux respawn-pane -k -t ${Tmux.quote(original.pane)} 'stty -echo; cat'")
                 assertFailsWith<IllegalStateException> { control.verifyResume(original, path) }
+                trusted().use { phone ->
+                    phone.connect(login)
+                    val failure = assertFailsWith<MtmuxException> { phone.openTmuxTerminal(original, path, 80, 24) }
+                    assertEquals(ErrorCode.TASK_GONE, failure.code)
+                    assertFalse(phone.isReusable())
+                }
                 val fresh = control.bindPane(session, path)
                 assertNotEquals(original, fresh)
                 control.exec("$tmux kill-pane -t ${Tmux.quote(original.pane)}")
@@ -339,6 +346,90 @@ class SshIntegrationTest {
                 val forgedServer = PaneBinding.parse(session, fresh.identity.replaceBefore(':', "99999999"))
                 assertFailsWith<IllegalStateException> { control.verifyResume(forgedServer, path) }
             } finally { control.exec("$tmux kill-session -t ${Tmux.quote(session)}") }
+        }
+    }
+
+    @Test fun `large tmux redraw does not block verification and reaches the terminal in order`() {
+        val login = login()
+        val path = System.getenv("MTMUX_TEST_TMUX")
+        val tmux = Tmux.quote(path) + " -u"
+        val screen = """
+            stty -echo
+            awk 'BEGIN {
+                for (row = 0; row < 42; row++) {
+                    for (col = 0; col < 119; col++)
+                        printf "\033[38;5;%dm\033[48;5;%dm%c", 16+(col+row)%216, 16+(col*7+row)%216, 65+(col+row)%26
+                    printf "\033[0m\n"
+                }
+                print "MTMUX_STARTUP_SCREEN"
+            }'
+            read -r reply
+            printf '\nMTMUX_REPLY_%s\n' "${'$'}reply"
+            exec sleep 30
+        """.trimIndent()
+        trusted().use { control ->
+            control.connect(login)
+            fun exec(command: String): String {
+                val result = control.exec(command)
+                assertEquals(0, result.status, result.error)
+                return result.output.trim()
+            }
+            val session = exec("$tmux new-session -d -P -F '#{session_id}' -s redraw-test -x 120 -y 44 ${Tmux.quote(screen)}")
+            val target = Tmux.quote(session)
+            try {
+                val paintDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (!exec("$tmux capture-pane -p -t $target").contains("MTMUX_STARTUP_SCREEN")) {
+                    assertTrue(System.nanoTime() < paintDeadline, "The initial screen was not drawn")
+                    Thread.sleep(25)
+                }
+                val binding = control.bindPane(session, path)
+                trusted().use { desktop ->
+                    desktop.connect(login)
+                    desktop.openTerminal(Tmux.attach(session, path), 120, 44)
+                    val desktopReader = thread(isDaemon = true) { desktop.pump {} }
+                    try {
+                        trusted().use { phone ->
+                            phone.connect(login)
+                            phone.prepareTmux(session, binding, false, path)
+                            val token = phone.openTmuxTerminal(binding, path, 40, 50)
+                            assertEquals(setOf("120x44", "40x50"), exec("$tmux list-clients -t $target -F '#{client_width}x#{client_height}'").lines().toSet())
+
+                            val firstScreen = CountDownLatch(1)
+                            val echoed = CountDownLatch(1)
+                            val firstScreenByteCount = AtomicInteger()
+                            val output = ByteArrayOutputStream()
+                            val phoneReader = thread(isDaemon = true) {
+                                phone.pump { bytes ->
+                                    output.write(bytes)
+                                    val text = output.toString(Charsets.UTF_8.name())
+                                    if (firstScreen.count > 0 && text.contains("MTMUX_STARTUP_SCREEN")) {
+                                        firstScreenByteCount.set(output.size())
+                                        firstScreen.countDown()
+                                    }
+                                    if (text.substringAfter("MTMUX_STARTUP_SCREEN", "").contains("MTMUX_REPLY_after-check")) echoed.countDown()
+                                }
+                            }
+                            try {
+                                assertTrue(firstScreen.await(5, TimeUnit.SECONDS), "Missing initial output")
+                                assertTrue(firstScreenByteCount.get() > 32 * 1024, "The peak redraw must exceed the default SSH pipe")
+                                phone.send(token, "after-check\r".encodeToByteArray())
+                                assertTrue(echoed.await(5, TimeUnit.SECONDS), "Missing reply after the buffered screen")
+                            } finally {
+                                phone.close()
+                                phoneReader.join(3000)
+                            }
+                            assertFalse(phoneReader.isAlive)
+                        }
+                        assertTrue(desktopReader.isAlive)
+                    } finally {
+                        desktop.close()
+                        desktopReader.join(3000)
+                    }
+                    assertFalse(desktopReader.isAlive)
+                }
+            } finally {
+                exec("$tmux kill-session -t $target")
+            }
         }
     }
 

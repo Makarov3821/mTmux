@@ -1293,6 +1293,7 @@ class TerminalUiTest {
             border("└", "┴", "┘")
         )
         controller.connect(login)
+        var tableSession: String? = null
         try {
             fun remote(command: String): String {
                 val result = controller.exec(command)
@@ -1305,6 +1306,7 @@ class TerminalUiTest {
             remote("printf '# Table link\\n' > $folder/wide-table.md")
             val (session, pane) = remote("$tmux new-session -d -P -F '#{session_id} #{pane_id}' -s wide-table -x 110 -y 24 -c $folder " +
                 quote(print)).split(' ')
+            tableSession = session
             val paneTarget = quote(pane)
             remote("$tmux resize-window -t $paneTarget -x 110 -y 24")
             compose.waitUntil(10000) { remote("$tmux capture-pane -p -J -S - -t $paneTarget").contains("RIGHT-MOST") }
@@ -1397,8 +1399,13 @@ class TerminalUiTest {
             compose.onNodeWithTag("close-wide-table").performClick()
             assertEquals(before, remote("$tmux display-message -p -t $paneTarget '#{pane_width}:#{pane_mode}:#{scroll_position}'"))
         } finally {
-            disconnectFixture()
-            controller.close()
+            try {
+                disconnectFixture()
+            } finally {
+                controller.use { connection ->
+                    tableSession?.let { connection.exec("$tmux kill-session -t ${quote(it)}") }
+                }
+            }
         }
     }
 
