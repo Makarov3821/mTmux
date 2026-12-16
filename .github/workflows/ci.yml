@@ -36,7 +36,7 @@ jobs:
       - run: git diff --exit-code -- app/src/main/assets/terminal
       - run: npm run test:browser
         working-directory: web
-      - run: ./gradlew :core:test :app:testStandardDebugUnitTest :app:assembleStandardDebug :app:assembleStandardDebugAndroidTest :app:lintStandardDebug --console=plain
+      - run: ./gradlew :core:test :orca:test :app:testStandardDebugUnitTest :app:assembleStandardDebug :app:assembleStandardDebugAndroidTest :app:lintStandardDebug --console=plain
       - name: Verify standard APK has no voice payload or permission
         run: |
           apk=app/build/outputs/apk/standard/debug/app-standard-debug.apk
@@ -54,3 +54,4 @@ jobs:
             app/build/outputs/apk/androidTest/standard/debug/*.apk
             app/build/reports/lint-results-standardDebug.*
             core/build/reports/tests/
+            orca/build/reports/tests/

@@ -1,0 +1,70 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Isolated loopback Orca Server fixture (Linux)")
+    parser.add_argument("node", type=Path)
+    parser.add_argument("server", type=Path)
+    parser.add_argument("profile", type=Path)
+    parser.add_argument("port", type=int)
+    args = parser.parse_args()
+    home = args.profile.resolve()
+    home.relative_to(Path(".tools/t").resolve())
+    home.mkdir(mode=0o700)
+    data = home / "data"
+    work = home / "work"
+    work.mkdir()
+    cli = data / "cli/bin/orca-ide"
+    env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin",
+               ORCA_USER_DATA=str(data), ORCA_USER_DATA_PATH=str(data))
+
+    def run(*command):
+        output = subprocess.check_output([cli, *command, "--environment", "local", "--json"],
+                                         env=env, cwd=home, timeout=20)
+        return json.loads(output)["result"]
+
+    with (home / "server.log").open("x") as log:
+        server = subprocess.Popen([args.node.resolve(), args.server.resolve(), "--bind", "127.0.0.1",
+                                   "--port", str(args.port), "--no-pairing", "--refuse-public"],
+                                  cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 40
+            while not (cli.exists() and (data / "orca-runtime.json").exists()):
+                if server.poll() is not None or time.monotonic() > deadline:
+                    raise RuntimeError("Orca startup failed, inspect the private fixture log")
+                time.sleep(0.2)
+            status = run("status")["runtime"]
+            run("repo", "add", "--path", work, "--kind", "folder")
+            command = 'export MTMUX_RUN=$$; echo G0-START-$$; sleep 3; echo G0-OFFLINE-$$'
+            terminal = run("terminal", "create", "--worktree", f"path:{work}", "--title", "mtmux-g0",
+                           "--command", command)["terminal"]
+            record = dict(cli=str(cli), port=args.port, runtime=status["runtimeId"],
+                          version=status["appVersion"], terminal=terminal["handle"],
+                          incarnation=terminal["incarnationId"], pid=terminal["processId"],
+                          offlineSince=time.time())
+            (home / "fixture.json").write_text(json.dumps(record))
+            print("ready", record["version"], args.port, flush=True)
+            while not (home / "stop").exists():
+                if server.poll() is not None:
+                    raise RuntimeError("Orca stopped")
+                time.sleep(0.5)
+            run("terminal", "close", "--terminal", terminal["handle"])
+        finally:
+            server.terminate()
+            server.wait(timeout=15)
+            # 只清理此临时目录内启动的守护进程。
+            for record in sorted((data / "daemon").glob("*.pid")):
+                pid = json.loads(record.read_text())["pid"]
+                cmd = Path(f"/proc/{pid}/cmdline")
+                if cmd.exists() and os.fsencode(str(data / "daemon") + "/") in cmd.read_bytes():
+                    os.kill(pid, signal.SIGTERM)
+
+
+if __name__ == "__main__":
+    main()

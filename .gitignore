@@ -66,5 +66,6 @@ __pycache__/
 /app/src/androidTestVoice/assets/ui-catalog/*.png
 /docs/plan-ui/png/
 
-# Local iOS migration research (not for source submission).
+# Local design plans
 /docs/local-plans/ios-migration-plan.md
+/orca-integration-plan.md

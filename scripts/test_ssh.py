@@ -1,6 +1,7 @@
 import os
 import argparse
 import base64
+import json
 from pathlib import Path
 import pwd
 import shutil
@@ -17,10 +18,39 @@ def main():
     parser.add_argument("--android", action="store_true", help="Run Android UI + shell tests on an attached test device/emulator")
     parser.add_argument("--test-class", help="Optional Android instrumentation class or class#method filter")
     parser.add_argument("--core-test", action="append", help="Optional Gradle --tests filter for the loopback JVM fixture")
+    parser.add_argument("--orca", action="store_true", help="Run Mobile integration against an isolated local Orca fixture")
+    parser.add_argument("--orca-fixture", type=Path, help="Private fixture directory created by orca_fixture.py")
+    parser.add_argument("--second-orca", type=Path, help="Second independent fixture for concurrent JVM testing")
     parser.add_argument("--probe-pty", action="store_true", help="Check fixture PTY allocation using an isolated OpenSSH client")
     parser.add_argument("--android-variant", choices=("standard", "voice"), default="standard",
                         help="Product flavor used for Android tests (default: standard)")
     options = parser.parse_args()
+    if options.orca_fixture:
+        options.orca = True
+        profile = options.orca_fixture.resolve()
+        profile.relative_to(Path(".tools/t").resolve())
+        fixture = json.loads((profile / "fixture.json").read_text())
+        if Path(fixture["cli"]) != profile / "data/cli/bin/orca-ide":
+            parser.error("Orca CLI does not belong to this fixture")
+        for key, field in (("CLI", "cli"), ("PORT", "port"), ("ID", "runtime"), ("TERMINAL", "terminal")):
+            os.environ[f"MTMUX_ORCA_TEST_{key}"] = str(fixture[field])
+        os.environ["MTMUX_ORCA_FIXTURE"] = str(profile)
+        print("Orca", fixture["version"], "seconds since terminal creation:",
+              round(time.time() - fixture["offlineSince"]), flush=True)
+    if options.second_orca:
+        if not options.orca_fixture or options.android:
+            parser.error("--second-orca requires --orca-fixture in JVM mode")
+        secondary = options.second_orca.resolve()
+        secondary.relative_to(Path(".tools/t").resolve())
+        os.environ["MTMUX_ORCA_SECOND"] = str(secondary)
+    if options.orca and (options.core_test or options.test_class):
+        parser.error("--orca selects its own tests")
+    if options.orca:
+        for name in ("MTMUX_ORCA_TEST_CLI", "MTMUX_ORCA_TEST_PORT", "MTMUX_ORCA_TEST_ID"):
+            if not os.environ.get(name):
+                parser.error(f"--orca requires {name} for a disposable instance")
+        if options.android and not os.environ.get("MTMUX_ORCA_TEST_TERMINAL"):
+            parser.error("--android --orca requires MTMUX_ORCA_TEST_TERMINAL")
     sshd = shutil.which("sshd") or "/usr/sbin/sshd"
     if not Path(sshd).is_file():
         raise SystemExit("Install openssh-server to run this integration test")
@@ -75,7 +105,7 @@ bind -n WheelDownPane {
         wrapper.chmod(0o700)
         subprocess.run([str(wrapper), "new-session", "-d", "-s", "测试会话", "-n", "工作窗口", "-x", "100", "-y", "24",
                         "printf 'BEFORE_ATTACH_HISTORY\\n'; i=0; while [ $i -lt 160 ]; do printf 'history-%03d\\n' \"$i\"; i=$((i+1)); done; exec sleep 300"], check=True)
-        if options.android:
+        if options.android and not options.orca:
             shell = folder / "fixture-shell"
             shell.write_text('#!/bin/sh\nif [ -n "$SSH_ORIGINAL_COMMAND" ]; then exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"; fi\n' + "cd " + shlex.quote(str(folder)) + "\nprintf '\\033[32mMTMUX_SSH_WELCOME\\033[0m\\n'\nexport PS1='mtmux-test$ '\nexec /bin/sh -i\n")
             shell.chmod(0o700)
@@ -117,6 +147,12 @@ bind -n WheelDownPane {
                                    "-Pandroid.testInstrumentationRunnerArguments.fixtureHostKey=" + env["MTMUX_TEST_HOST_KEY"]]
                         if options.test_class:
                             command.append("-Pandroid.testInstrumentationRunnerArguments.class=" + options.test_class)
+                        if options.orca:
+                            command.extend(["-Pmtmux.orcaProbe=true",
+                                            "-Pandroid.testInstrumentationRunnerArguments.class=dev.mtmux.OrcaProbeTest"])
+                            for name in ("CLI", "PORT", "ID", "TERMINAL"):
+                                value = env[f"MTMUX_ORCA_TEST_{name}"]
+                                command.append(f"-Pandroid.testInstrumentationRunnerArguments.orca{name}={value}")
                         result = subprocess.run(command, env=env)
                         if result.returncode:
                             raise RuntimeError("Android fixture tests failed; inspect app/build/reports/androidTests")
@@ -129,8 +165,9 @@ bind -n WheelDownPane {
                             "-p", str(port), "-tt", f"{user}@127.0.0.1", "printf PTY_FIXTURE_OK; exit"], capture_output=True, timeout=10)
                         print("Fixture PTY probe:", "OK" if b"PTY_FIXTURE_OK" in probe.stdout else "FAILED",
                             "(PTY allocation refused)" if b"PTY allocation" in probe.stderr else "", flush=True)
-                    command = ["./gradlew", ":core:test", "--no-daemon", "-Pkotlin.compiler.execution.strategy=in-process",
-                               "--rerun-tasks", "--console=plain", "--max-workers=2"]
+                    tasks = [":orca:test", "--rerun"] if options.orca else [":core:test", "--rerun-tasks"]
+                    command = ["./gradlew", *tasks, "--no-daemon", "-Pkotlin.compiler.execution.strategy=in-process",
+                               "--console=plain", "--max-workers=2"]
                     for test in options.core_test or []:
                         command.extend(["--tests", test])
                     subprocess.run(command, env=env, check=True)
