@@ -111,7 +111,12 @@ private class AuthFields(host: String = "", port: Int = 22, user: String = "", k
     var name by remember { mutableStateOf(initial?.explicitAlias().orEmpty()) }
     var path by remember { mutableStateOf(initial?.path ?: "tmux") }
     var mouse by remember { mutableStateOf(initial?.enableTmuxMouse ?: true) }
-    var advanced by remember { mutableStateOf(false) }
+    var enableTmux by remember { mutableStateOf(initial?.enableTmux ?: true) }
+    var enableOrca by remember { mutableStateOf(initial?.enableOrca ?: false) }
+    var orcaCliPath by remember { mutableStateOf(initial?.orcaCliPath ?: "orca-ide") }
+    var orcaDataDir by remember { mutableStateOf(initial?.orcaDataDir.orEmpty()) }
+    var orcaPortText by remember { mutableStateOf(initial?.orcaPort?.takeIf { it in 1..65535 }?.toString().orEmpty()) }
+    var advanced by remember { mutableStateOf(initial?.enableOrca == true || initial?.enableTmux == false) }
     var jumpsEnabled by remember { mutableStateOf(initial?.jumps?.isNotEmpty() == true) }
     val hops = remember { mutableStateListOf<AuthFields>().apply { initial?.jumps?.forEach { add(AuthFields(it.host,it.port,it.user,it.keyAuthentication,loaded.getOrNull()?.jumps?.get(it.id),it.id)) } } }
     var dirty by remember { mutableStateOf(false) }; var abandon by remember { mutableStateOf(false) }
@@ -146,10 +151,32 @@ private class AuthFields(host: String = "", port: Int = 22, user: String = "", k
                 val hopsOk = if (jumpsEnabled) hops.map { it.validate() }.all { it } && hops.isNotEmpty() else true
                 if (!hopsOk) { advanced = true; error = R.string.editor_err_jumps }
                 else if (targetOk) runCatching {
-                    Tmux.version(path)
-                    val profile = ServerProfile(initial?.id ?: UUID.randomUUID().toString(), name.trim(),
-                        target.host.trim(), target.port.toInt(), target.user.trim(), path, target.key, mouse,
-                        if (jumpsEnabled) hops.map { JumpHost(it.id,it.host.trim(),it.port.toInt(),it.user.trim(),it.key) } else emptyList())
+                    if (enableTmux) Tmux.version(path)
+                    val parsedOrcaPort = if (orcaPortText.trim().isEmpty()) 0 else {
+                        val v = orcaPortText.trim().toIntOrNull()
+                        require(v != null && v in 1..65535) { "invalid orca port" }
+                        v
+                    }
+                    val cleanCli = orcaCliPath.trim().ifEmpty { "orca-ide" }
+                    require(cleanCli.none { it.isISOControl() || it.isWhitespace() }) { "invalid orca cli" }
+                    val cleanDataDir = orcaDataDir.trim()
+                    require(cleanDataDir.none { it.isISOControl() }) { "invalid orca data dir" }
+                    val profile = ServerProfile(
+                        id = initial?.id ?: UUID.randomUUID().toString(),
+                        name = name.trim(),
+                        host = target.host.trim(),
+                        port = target.port.toInt(),
+                        user = target.user.trim(),
+                        path = path,
+                        keyAuthentication = target.key,
+                        enableTmuxMouse = mouse,
+                        jumps = if (jumpsEnabled) hops.map { JumpHost(it.id,it.host.trim(),it.port.toInt(),it.user.trim(),it.key) } else emptyList(),
+                        enableTmux = enableTmux,
+                        enableOrca = enableOrca,
+                        orcaPort = parsedOrcaPort,
+                        orcaCliPath = cleanCli,
+                        orcaDataDir = cleanDataDir
+                    )
                     val credentials = SavedCredentials(target.password,target.privateKey,target.passphrase,
                         if (jumpsEnabled) hops.associate { it.id to it.secret() } else emptyMap())
                     if (needsServerVerification(initial, profile, loaded.getOrNull(), credentials)) verification = ServerDraft(profile, credentials)
@@ -220,9 +247,35 @@ private class AuthFields(host: String = "", port: Int = 22, user: String = "", k
                         FilledTonalButton(onClick = { pickJump = true }, shape = RoundedCornerShape(12.dp), modifier = Modifier.weight(1f).testTag("jump-from-saved")) { Text(stringResource(R.string.editor_jump_from_saved), textAlign = TextAlign.Center) }
                     }
                 }
-                OutlinedTextField(path, { path = it; dirty = true }, label = { Text(stringResource(R.string.editor_tmux_path)) }, shape = appFieldShape, colors = appFieldColors(),
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace), modifier = Modifier.fillMaxWidth().testTag("server-tmux-path"))
-                SettingRow(stringResource(R.string.editor_tmux_mouse), icon = UiSymbol.HAND) { Switch(mouse, { mouse = it; dirty = true }) }
+                SettingRow(stringResource(R.string.editor_enable_tmux), icon = UiSymbol.TERMINAL) {
+                    Switch(enableTmux, { enableTmux = it; dirty = true }, modifier = Modifier.testTag("enable-tmux"))
+                }
+                if (enableTmux) {
+                    OutlinedTextField(path, { path = it; dirty = true }, label = { Text(stringResource(R.string.editor_tmux_path)) }, shape = appFieldShape, colors = appFieldColors(),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace), modifier = Modifier.fillMaxWidth().testTag("server-tmux-path"))
+                    SettingRow(stringResource(R.string.editor_tmux_mouse), icon = UiSymbol.HAND) { Switch(mouse, { mouse = it; dirty = true }) }
+                }
+                SettingRow(stringResource(R.string.editor_enable_orca), icon = UiSymbol.SERVER) {
+                    Switch(enableOrca, { enableOrca = it; dirty = true }, modifier = Modifier.testTag("enable-orca"))
+                }
+                if (enableOrca) {
+                    OutlinedTextField(orcaCliPath, { orcaCliPath = it; dirty = true },
+                        label = { Text(stringResource(R.string.editor_orca_cli)) }, singleLine = true,
+                        shape = appFieldShape, colors = appFieldColors(),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth().testTag("server-orca-cli"))
+                    OutlinedTextField(orcaDataDir, { orcaDataDir = it; dirty = true },
+                        label = { Text(stringResource(R.string.editor_orca_data_dir)) }, singleLine = true,
+                        placeholder = { Text("~/.orca") },
+                        shape = appFieldShape, colors = appFieldColors(),
+                        textStyle = MaterialTheme.typography.bodyLarge.copy(fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth().testTag("server-orca-data-dir"))
+                    OutlinedTextField(orcaPortText, { orcaPortText = it; dirty = true },
+                        label = { Text(stringResource(R.string.editor_orca_port)) }, singleLine = true,
+                        placeholder = { Text(stringResource(R.string.editor_orca_port_auto)) },
+                        shape = appFieldShape, colors = appFieldColors(),
+                        modifier = Modifier.fillMaxWidth().testTag("server-orca-port"))
+                }
             }
             }
             Spacer(Modifier.height(12.dp))

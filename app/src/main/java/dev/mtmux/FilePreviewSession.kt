@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 internal data class PreviewRequest(val target:String,val token:String,val connection:SshClient,
-    val binding:PaneBinding?,val tmux:String,val server:String,val host:String?=null)
+    val binding:PaneBinding?,val tmux:String,val server:String,val host:String?=null,val worktreeBase:String?=null)
 internal data class PreviewDocument(val path:String,val root:String,val file:File,
     val kind:RemoteFilePaths.Kind,val text:String?,val url:String)
 internal data class PreviewResource(val stream:InputStream,val kind:RemoteFilePaths.Kind,val size:Long,val mime:String?=null)
@@ -46,7 +46,9 @@ internal class FilePreviewSession(context:Context,private val request:PreviewReq
     init {DebugLog.event(DebugLog.Event.PREVIEW_OPEN,trace)}
     fun base():String=synchronized(transfers) {
         connect()
-        request.binding?.let {request.connection.paneDirectory(it,request.tmux)} ?: home
+        request.worktreeBase?.takeIf { it.isNotBlank() }
+            ?: request.binding?.let { request.connection.paneDirectory(it,request.tmux) }
+            ?: home
     }
     private fun connect() {
         checkOpen()

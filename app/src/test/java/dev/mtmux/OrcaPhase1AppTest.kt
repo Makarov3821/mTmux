@@ -1,0 +1,145 @@
+package dev.mtmux
+
+import android.content.SharedPreferences
+import dev.mtmux.core.*
+import dev.mtmux.orca.MobileDevice
+import org.junit.Assert.*
+import org.junit.Test
+import java.io.File
+import java.util.Base64
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.spec.GCMParameterSpec
+
+class OrcaPhase1AppTest {
+    private class MemoryPrefs : SharedPreferences {
+        private val map = linkedMapOf<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(map)
+        override fun getString(key: String?, defValue: String?): String? = map[key] as? String ?: defValue
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? = defValues
+        override fun getInt(key: String?, defValue: Int): Int = map[key] as? Int ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = map[key] as? Long ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = map[key] as? Float ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = map[key] as? Boolean ?: defValue
+        override fun contains(key: String?): Boolean = map.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) = Unit
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val updates = linkedMapOf<String, Any?>()
+            private val removals = linkedSetOf<String>()
+            private var clearAll = false
+            override fun putString(key: String?, value: String?) = apply { if (key != null) updates[key] = value }
+            override fun putStringSet(key: String?, values: MutableSet<String>?) = this
+            override fun putInt(key: String?, value: Int) = apply { if (key != null) updates[key] = value }
+            override fun putLong(key: String?, value: Long) = apply { if (key != null) updates[key] = value }
+            override fun putFloat(key: String?, value: Float) = apply { if (key != null) updates[key] = value }
+            override fun putBoolean(key: String?, value: Boolean) = apply { if (key != null) updates[key] = value }
+            override fun remove(key: String?) = apply { if (key != null) removals.add(key) }
+            override fun clear() = apply { clearAll = true }
+            override fun commit(): Boolean {
+                if (clearAll) map.clear()
+                removals.forEach { map.remove(it) }
+                map.putAll(updates)
+                return true
+            }
+            override fun apply() { commit() }
+        }
+    }
+
+    private class JvmAesBox : OrcaSecretBox {
+        private val key = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        override fun encrypt(aad: ByteArray, plaintext: ByteArray): String {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key)
+            cipher.updateAAD(aad)
+            val iv = Base64.getEncoder().encodeToString(cipher.iv)
+            val ct = Base64.getEncoder().encodeToString(cipher.doFinal(plaintext))
+            return "$iv:$ct"
+        }
+        override fun decrypt(aad: ByteArray, encoded: String): ByteArray {
+            val (ivB64, ctB64) = encoded.split(':')
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, Base64.getDecoder().decode(ivB64)))
+            cipher.updateAAD(aad)
+            return cipher.doFinal(Base64.getDecoder().decode(ctB64))
+        }
+    }
+
+    @Test fun orcaAuthSurvivesSshAuthMethodAndTmuxPathChangesAndBlocksLateCacheWrites() {
+        val prefs = MemoryPrefs()
+        val refreshPrefs = MemoryPrefs()
+        val dir = createTempDir("orca-cache-test")
+        try {
+            val store = OrcaAuthStore(prefs, JvmAesBox())
+            val cache = OrcaInventoryCache(dir, refreshPrefs)
+            val pubA = Base64.getEncoder().encodeToString(ByteArray(32) { 1 })
+            val privA = ByteArray(32) { 2 }
+            val deviceA = MobileDevice.fromStored(pubA, "dev-a", 1, privA)
+
+            val saved = store.save("p1", "rt-1", 6768, "1.4.309", deviceA, routeRevision = "route-v1")
+            assertEquals(1L, saved.authGeneration)
+
+            // Switching SSH auth method or tmux path does not change Orca AAD -> device still decrypts!
+            val reloaded = store.loadDevice("p1")!!
+            assertEquals("dev-a", reloaded.id)
+            assertArrayEquals(privA, reloaded.exportPrivateKey())
+
+            // Write inventory cache under generation 1.
+            val snap = InventorySnapshot(
+                backend = BackendKind.ORCA,
+                profileId = "p1",
+                runtimeId = "rt-1",
+                serverPublicKey = pubA,
+                serverVersion = "1.4.309",
+                protocolVersion = 3,
+                items = listOf(
+                    InventoryItem(
+                        ref = SessionRef(BackendKind.ORCA, "p1", "rt-1", ExecutionHostRef("local", true), "ws-1", SessionKind.TERMINAL, "inc-1", "term_1", "inc-1"),
+                        title = "codex",
+                        subtitle = "repo · main",
+                        state = AgentState.AWAITING_APPROVAL
+                    )
+                ),
+                workspaces = listOf(WorkspaceRef("ws-1", "proj-1", "repo", "/home/u/repo", "main", ExecutionHostRef("local", true))),
+                updatedAt = 999L
+            )
+            assertTrue(cache.writeIfCurrent("p1", saved.authGeneration, { store.generation("p1") }, snap))
+            val readBack = cache.read("p1", saved.authGeneration, "rt-1")
+            assertNotNull(readBack)
+            assertEquals(1, readBack!!.items.size)
+            assertEquals(AgentState.AWAITING_APPROVAL, readBack.items.single().state)
+
+            // Cloned identity detection across two profiles sharing pubA.
+            store.save("p2", "rt-2", 6768, "1.4.309", MobileDevice.fromStored(pubA, "dev-b", 1, ByteArray(32) { 3 }), "route-v2")
+            assertEquals(setOf("p2"), store.conflictingProfiles("p1"))
+
+            // Clearing local auth bumps generation, purges cache, and blocks late stale writes.
+            val staleGen = saved.authGeneration
+            store.clearLocal("p1", cache)
+            assertNull(store.record("p1"))
+            assertNull(cache.read("p1", staleGen, "rt-1"))
+            assertFalse(cache.writeIfCurrent("p1", staleGen, { store.generation("p1") }, snap))
+            assertNull(cache.read("p1", store.generation("p1"), "rt-1"))
+            assertTrue(store.conflictingProfiles("p2").isEmpty())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun orcaRefreshThrottleIsIndependentOfTmuxPath() {
+        val dir = createTempDir("orca-refresh-test")
+        try {
+            val cache = OrcaInventoryCache(dir, MemoryPrefs())
+            assertTrue(cache.shouldRefresh("p1", "route-1", now = 1_000_000L))
+            cache.markAttempt("p1", "route-1", now = 1_000_000L)
+            // Same SSH route within 5 minutes -> throttled even if tmux path changed.
+            assertFalse(cache.shouldRefresh("p1", "route-1", now = 1_100_000L))
+            // SSH route changed -> immediately eligible to refresh.
+            assertTrue(cache.shouldRefresh("p1", "route-2", now = 1_100_000L))
+            // After 5 minutes -> eligible again.
+            assertTrue(cache.shouldRefresh("p1", "route-1", now = 1_300_001L))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+}

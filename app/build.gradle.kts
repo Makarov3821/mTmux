@@ -3,6 +3,7 @@ plugins {
     kotlin("android")
     id("org.jetbrains.kotlin.plugin.compose")
 }
+val orcaProbe = providers.gradleProperty("mtmux.orcaProbe").orNull == "true"
 android {
     namespace = "dev.mtmux"
     ndkVersion = "28.2.13676358"
@@ -45,6 +46,7 @@ android {
         }
     }
     buildFeatures { compose = true; buildConfig = true }
+    if (orcaProbe) sourceSets["androidTest"].java.srcDir("src/orcaProbe/kotlin")
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -54,6 +56,7 @@ android {
 kotlin { jvmToolchain(17) }
 dependencies {
     implementation(project(":core"))
+    implementation(project(":orca"))
     "voiceImplementation"(project(":voice"))
     implementation(platform("androidx.compose:compose-bom:2025.10.01"))
     implementation("androidx.activity:activity-compose:1.11.0")

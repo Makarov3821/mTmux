@@ -5,29 +5,55 @@ import org.json.JSONObject
 
 /** In-memory selection, including attempts that have not connected successfully yet. */
 data class TaskConnection(val profile: ServerProfile, val task: RecentTask?) {
-    fun matches(current: ServerProfile) = profile.id == current.id && profile.host == current.host &&
-        profile.port == current.port && profile.user == current.user && profile.path == current.path &&
-        profile.routeContext() == current.routeContext()
+    fun matches(current: ServerProfile): Boolean {
+        val base = profile.id == current.id && profile.host == current.host &&
+            profile.port == current.port && profile.user == current.user &&
+            profile.routeContext() == current.routeContext()
+        return if (task?.isOrca == true) base else base && profile.path == current.path
+    }
 }
 
 /** References an existing credential profile; never stores credentials or terminal text. */
 data class RecentTask(
     val profileId: String, val host: String, val port: Int, val user: String, val path: String,
     val hostKey: String, val identity: String?, val sessionName: String, val windowName: String,
-    val usedAt: Long = System.currentTimeMillis(), val route: String = ""
+    val usedAt: Long = System.currentTimeMillis(), val route: String = "",
+    val backend: String = "tmux", val orcaRuntimeId: String = "", val orcaHandle: String = "",
+    val orcaIncarnationId: String = "", val orcaWorktreePath: String = ""
 ) {
-    val binding: PaneBinding? get() = identity?.let { PaneBinding.parse(it.split(':')[2], it) }
-    fun matches(profile: ServerProfile) = profileId == profile.id && host == profile.host && port == profile.port &&
-        user == profile.user && path == profile.path && route == profile.routeContext()
+    val isOrca: Boolean get() = backend == "orca" && orcaHandle.isNotEmpty()
+    val binding: PaneBinding? get() = if (isOrca) null else identity?.let { PaneBinding.parse(it.split(':')[2], it) }
+    fun matches(profile: ServerProfile): Boolean {
+        val base = profileId == profile.id && host == profile.host && port == profile.port &&
+            user == profile.user && route == profile.routeContext()
+        return if (isOrca) base else base && path == profile.path
+    }
     fun encode(): String = JSONObject().put("profile", profileId).put("host", host).put("port", port)
         .put("user", user).put("path", path).put("hostKey", hostKey).put("identity", identity ?: "")
-        .put("sessionName", sessionName).put("windowName", windowName).put("usedAt", usedAt).put("route", route).toString()
+        .put("sessionName", sessionName).put("windowName", windowName).put("usedAt", usedAt).put("route", route)
+        .put("backend", backend).put("orcaRuntimeId", orcaRuntimeId).put("orcaHandle", orcaHandle)
+        .put("orcaIncarnationId", orcaIncarnationId).put("orcaWorktreePath", orcaWorktreePath).toString()
     companion object {
         fun decode(text: String): RecentTask {
             val j = JSONObject(text)
-            return RecentTask(j.getString("profile"), j.getString("host"), j.getInt("port"), j.getString("user"),
-                j.getString("path"), j.getString("hostKey"), j.getString("identity").takeIf { it.isNotEmpty() },
-                j.getString("sessionName"), j.getString("windowName"), j.getLong("usedAt"), j.optString("route", "")).also { it.binding }
+            return RecentTask(
+                profileId = j.getString("profile"),
+                host = j.getString("host"),
+                port = j.getInt("port"),
+                user = j.getString("user"),
+                path = j.getString("path"),
+                hostKey = j.getString("hostKey"),
+                identity = j.getString("identity").takeIf { it.isNotEmpty() },
+                sessionName = j.getString("sessionName"),
+                windowName = j.getString("windowName"),
+                usedAt = j.getLong("usedAt"),
+                route = j.optString("route", ""),
+                backend = j.optString("backend", "tmux"),
+                orcaRuntimeId = j.optString("orcaRuntimeId", ""),
+                orcaHandle = j.optString("orcaHandle", ""),
+                orcaIncarnationId = j.optString("orcaIncarnationId", ""),
+                orcaWorktreePath = j.optString("orcaWorktreePath", "")
+            ).also { it.binding }
         }
     }
 }

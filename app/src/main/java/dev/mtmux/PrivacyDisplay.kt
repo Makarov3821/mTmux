@@ -25,6 +25,14 @@ class PrivacyDisplay(private val context: Context) {
         }
         return context.getString(R.string.privacy_server_number, number)
     }
+    fun maskPath(path: String, enabled: Boolean): String {
+        if (!enabled || path.isBlank()) return path
+        val trimmed = path.trimEnd('/')
+        val leaf = trimmed.substringAfterLast('/')
+        return if (leaf.isNotEmpty() && leaf != trimmed) "…/$leaf" else trimmed
+    }
+    fun maskEndpoint(port: Int, enabled: Boolean): String =
+        if (!enabled) "127.0.0.1:$port" else "loopback"
 }
 
 // Older versions saved the address as the name when the alias field was empty.
