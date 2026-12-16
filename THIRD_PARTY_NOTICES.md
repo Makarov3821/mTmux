@@ -47,3 +47,9 @@
 `src/shared/opencode-terminal-title.ts`, `agent-title-core.ts`, and `agent-title-status.ts`.
 Copyright (c) 2026 Lovecast Inc. Full MIT notice is bundled in `app/src/main/assets/LICENSE-orca.txt`.
 No Orca runtime, remote plugins, or hook configuration is installed.
+
+The standalone JVM module `:orca` adapts Mobile E2EE v2, device proofs, terminal
+stream framing and the key schedule test vector from stablyai/orca v1.4.309
+(`6c21a7f1b26fa222553c9dbaffd73342982b6369`), under the same MIT notice.
+It uses Java-WebSocket 1.6.0 (MIT), tweetnacl-java 1.1.2 (MIT),
+kotlinx-serialization-json 1.9.0 (Apache-2.0) and Bouncy Castle 1.83.

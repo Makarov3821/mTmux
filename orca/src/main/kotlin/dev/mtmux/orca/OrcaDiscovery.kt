@@ -1,0 +1,257 @@
+package dev.mtmux.orca
+
+import dev.mtmux.core.SshClient
+import dev.mtmux.core.Tmux
+import kotlinx.serialization.json.*
+import java.net.URI
+
+data class OrcaDiscoveryResult(
+    val runtimeId: String,
+    val appVersion: String,
+    val state: String,
+    val pid: Int?,
+    val port: Int?,
+    val loopbackOnly: Boolean?,
+    val installMode: String?,
+    val capabilities: Set<String>
+) {
+    val isReady: Boolean get() = state.equals("ready", ignoreCase = true)
+    val canAutoPairLoopback: Boolean get() = isReady && port != null && loopbackOnly == true
+}
+
+enum class OrcaRevokeOutcome { REVOKED, NOT_FOUND, CLI_UNAVAILABLE, FAILED }
+
+data class OrcaDiagnosticCheck(
+    val key: String,
+    val status: String, // "ok" | "warn" | "failed" | "unknown"
+    val detail: String
+)
+
+data class OrcaDiagnosticReport(
+    val checkedAt: Long,
+    val checks: List<OrcaDiagnosticCheck>,
+    val discovery: OrcaDiscoveryResult?
+)
+
+/**
+ * Read-only discovery, user-confirmed pairing offer generation, owner-CLI revocation,
+ * and read-only Orca Doctor diagnostics over an existing SSH session.
+ */
+object OrcaDiscovery {
+    const val DEFAULT_CLI = "orca-ide"
+    const val DEFAULT_PORT = 6768
+
+    internal fun envPrefix(dataDir: String): String = buildString {
+        append("PATH=\"\$HOME/.orca/cli/bin:\$PATH\" ORCA_ENVIRONMENT=local ")
+        val trimmed = dataDir.trim()
+        if (trimmed.isNotEmpty()) {
+            require(trimmed.none { it.isISOControl() }) { "Invalid Orca data directory" }
+            val quoted = Tmux.quote(trimmed)
+            append("ORCA_USER_DATA=").append(quoted)
+            append(" ORCA_USER_DATA_PATH=").append(quoted).append(' ')
+        }
+    }
+
+    internal fun quoteCli(cliPath: String): String {
+        val trimmed = cliPath.trim().ifEmpty { DEFAULT_CLI }
+        require(trimmed.none { it.isISOControl() || it.isWhitespace() }) { "Invalid Orca CLI path" }
+        return Tmux.quote(trimmed)
+    }
+
+    internal fun cliCommand(cliPath: String, dataDir: String, subcommand: String): String =
+        "${envPrefix(dataDir)}${quoteCli(cliPath)} $subcommand --environment local --json"
+
+    internal fun runtimeMetadataCommand(dataDir: String): String {
+        val trimmed = dataDir.trim()
+        return if (trimmed.isNotEmpty()) {
+            require(trimmed.none { it.isISOControl() }) { "Invalid Orca data directory" }
+            "cat ${Tmux.quote(trimmed.trimEnd('/') + "/orca-runtime.json")} 2>/dev/null"
+        } else {
+            "cat \"\$HOME/.orca/orca-runtime.json\" 2>/dev/null"
+        }
+    }
+
+    fun discover(
+        ssh: SshClient,
+        cliPath: String = DEFAULT_CLI,
+        dataDir: String = "",
+        configuredPort: Int = 0
+    ): OrcaDiscoveryResult {
+        val statusRes = ssh.exec(cliCommand(cliPath, dataDir, "status"), timeoutMs = 15_000)
+        if (statusRes.status != 0) {
+            error("Orca CLI status failed (${statusRes.status})")
+        }
+        val parsed = parseStatusOutput(statusRes.output)
+        val metaRes = ssh.exec(runtimeMetadataCommand(dataDir), timeoutMs = 10_000)
+        val (discoveredPort, loopbackOnly) = if (metaRes.status == 0 && metaRes.output.isNotBlank()) {
+            parseRuntimeTransports(metaRes.output)
+        } else {
+            null to null
+        }
+        val effectivePort = configuredPort.takeIf { it in 1..65535 } ?: discoveredPort
+        return parsed.copy(port = effectivePort, loopbackOnly = loopbackOnly)
+    }
+
+    /** Generates a Mobile offer pinned to 127.0.0.1. Never passes --mobile-pairing or --rotate. */
+    fun createMobileOffer(
+        ssh: SshClient,
+        cliPath: String = DEFAULT_CLI,
+        dataDir: String = "",
+        expectedPort: Int
+    ): MobileOffer {
+        require(expectedPort in 1..65535)
+        val result = ssh.exec(
+            cliCommand(cliPath, dataDir, "pair --mobile --address 127.0.0.1"),
+            timeoutMs = 15_000
+        )
+        check(result.status == 0) { "Orca pair failed (${result.status})" }
+        return MobileOffer.fromCli(result.output, expectedPort)
+    }
+
+    /** Revokes a paired device via the local owner CLI. */
+    fun revokeDevice(
+        ssh: SshClient,
+        cliPath: String = DEFAULT_CLI,
+        dataDir: String = "",
+        deviceId: String
+    ): OrcaRevokeOutcome {
+        require(deviceId.isNotBlank() && deviceId.none { it.isISOControl() || it.isWhitespace() })
+        val result = ssh.exec(
+            cliCommand(cliPath, dataDir, "pair revoke ${Tmux.quote(deviceId)}"),
+            timeoutMs = 15_000
+        )
+        if (result.status == 127) return OrcaRevokeOutcome.CLI_UNAVAILABLE
+        if (result.status != 0) return OrcaRevokeOutcome.FAILED
+        return runCatching {
+            val status = json(result.output)["result"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
+            when (status) {
+                "revoked" -> OrcaRevokeOutcome.REVOKED
+                "not_found" -> OrcaRevokeOutcome.NOT_FOUND
+                else -> if (json(result.output)["ok"] == JsonPrimitive(true)) OrcaRevokeOutcome.REVOKED else OrcaRevokeOutcome.FAILED
+            }
+        }.getOrDefault(OrcaRevokeOutcome.FAILED)
+    }
+
+    fun diagnose(
+        ssh: SshClient,
+        cliPath: String = DEFAULT_CLI,
+        dataDir: String = "",
+        configuredPort: Int = 0
+    ): OrcaDiagnosticReport {
+        val checks = mutableListOf<OrcaDiagnosticCheck>()
+        val trimmedCli = cliPath.trim().ifEmpty { DEFAULT_CLI }
+
+        val cliCheck = ssh.exec("${envPrefix(dataDir)}command -v ${quoteCli(trimmedCli)} && ${quoteCli(trimmedCli)} --version", timeoutMs = 10_000)
+        if (cliCheck.status != 0) {
+            checks += OrcaDiagnosticCheck("cli", "failed", "missing")
+            return OrcaDiagnosticReport(System.currentTimeMillis(), checks, null)
+        }
+        val cliVersion = cliCheck.output.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.lastOrNull().orEmpty()
+        checks += OrcaDiagnosticCheck("cli", "ok", cliVersion)
+
+        val discovery = runCatching { discover(ssh, trimmedCli, dataDir, configuredPort) }.getOrNull()
+        if (discovery == null) {
+            checks += OrcaDiagnosticCheck("runtime", "failed", "unreachable")
+            return OrcaDiagnosticReport(System.currentTimeMillis(), checks, null)
+        }
+        checks += OrcaDiagnosticCheck(
+            "runtime",
+            if (discovery.isReady) "ok" else "failed",
+            "${discovery.state} · ${discovery.appVersion}"
+        )
+
+        val bindStatus = when {
+            discovery.port == null -> "failed"
+            discovery.loopbackOnly == true -> "ok"
+            discovery.loopbackOnly == false -> "warn"
+            else -> "unknown"
+        }
+        val bindDetail = when {
+            discovery.port == null -> "no_websocket_listener"
+            discovery.loopbackOnly == true -> "127.0.0.1:${discovery.port}"
+            discovery.loopbackOnly == false -> "wide:${discovery.port}"
+            else -> "port:${discovery.port}"
+        }
+        checks += OrcaDiagnosticCheck("bind", bindStatus, bindDetail)
+
+        // Check SSH user vs running Orca process owner (A-01).
+        val pid = discovery.pid
+        if (pid != null && pid > 0) {
+            val ownerRes = ssh.exec("printf '%s\\n%s\\n' \"\$(id -un)\" \"\$(ps -o user= -p $pid 2>/dev/null | tr -d ' ')\"", timeoutMs = 10_000)
+            val lines = ownerRes.output.lines().map { it.trim() }
+            val sshUser = lines.getOrNull(0).orEmpty()
+            val procUser = lines.getOrNull(1).orEmpty()
+            checks += when {
+                sshUser.isNotEmpty() && procUser.isNotEmpty() && sshUser == procUser ->
+                    OrcaDiagnosticCheck("user", "ok", sshUser)
+                sshUser.isNotEmpty() && procUser.isNotEmpty() ->
+                    OrcaDiagnosticCheck("user", "warn", "$sshUser != $procUser")
+                else -> OrcaDiagnosticCheck("user", "unknown", "unavailable")
+            }
+        } else {
+            checks += OrcaDiagnosticCheck("user", "unknown", "no_pid")
+        }
+
+        // Check systemd lingering (R-01) — unknown on containers/Pod without loginctl.
+        val lingerRes = ssh.exec("command -v loginctl >/dev/null 2>&1 && loginctl show-user \"\$USER\" -p Linger --value 2>/dev/null || printf unknown", timeoutMs = 10_000)
+        val linger = lingerRes.output.trim().lowercase()
+        checks += when (linger) {
+            "yes" -> OrcaDiagnosticCheck("linger", "ok", "yes")
+            "no" -> OrcaDiagnosticCheck("linger", "warn", "no")
+            else -> OrcaDiagnosticCheck("linger", "unknown", "no_systemd")
+        }
+
+        return OrcaDiagnosticReport(System.currentTimeMillis(), checks, discovery)
+    }
+
+    internal fun parseStatusOutput(stdout: String): OrcaDiscoveryResult {
+        val root = json(stdout)
+        require(root["ok"] == JsonPrimitive(true)) { "Orca status returned not ok" }
+        val result = root.getValue("result").jsonObject
+        val runtime = result.getValue("runtime").jsonObject
+        val app = result["app"] as? JsonObject
+        val runtimeId = runtime.getValue("runtimeId").jsonPrimitive.content
+        val appVersion = (runtime["appVersion"] as? JsonPrimitive)?.contentOrNull.orEmpty()
+        val state = (runtime["state"] as? JsonPrimitive)?.contentOrNull ?: "unknown"
+        val pid = (app?.get("pid") as? JsonPrimitive)?.intOrNull
+        val installMode = ((runtime["remoteUpdateSupport"] as? JsonObject)
+            ?.get("installMode") as? JsonPrimitive)?.contentOrNull
+        val caps = (runtime["capabilities"] as? JsonArray)
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+            ?.toSet()
+            .orEmpty()
+        return OrcaDiscoveryResult(
+            runtimeId = runtimeId,
+            appVersion = appVersion,
+            state = state,
+            pid = pid,
+            port = null,
+            loopbackOnly = null,
+            installMode = installMode,
+            capabilities = caps
+        )
+    }
+
+    internal fun parseRuntimeTransports(metadataJson: String): Pair<Int?, Boolean?> {
+        val root = json(metadataJson)
+        val transports = root["transports"] as? JsonArray ?: return null to null
+        var wsPort: Int? = null
+        var allLoopback = true
+        var foundWs = false
+        for (item in transports) {
+            val obj = item as? JsonObject ?: continue
+            if ((obj["kind"] as? JsonPrimitive)?.contentOrNull != "websocket") continue
+            val endpoint = (obj["endpoint"] as? JsonPrimitive)?.contentOrNull ?: continue
+            val uri = runCatching { URI(endpoint) }.getOrNull() ?: continue
+            foundWs = true
+            val host = uri.host.orEmpty().lowercase()
+            if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
+                allLoopback = false
+            }
+            if (uri.port in 1..65535 && wsPort == null) {
+                wsPort = uri.port
+            }
+        }
+        return if (foundWs) wsPort to allLoopback else null to null
+    }
+}
