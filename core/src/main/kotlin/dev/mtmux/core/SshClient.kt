@@ -1,6 +1,7 @@
 package dev.mtmux.core
 
 import com.jcraft.jsch.ChannelExec
+import com.jcraft.jsch.ChannelDirectTCPIP
 import com.jcraft.jsch.ChannelShell
 import com.jcraft.jsch.JSch
 import com.jcraft.jsch.Session
@@ -162,6 +163,31 @@ class SshClient(private val pins: PinStore, private val confirmUnknownHost: ((Ho
         } catch (error: Exception) {
             total.end(if (cancelled) TraceResult.CANCELLED else TraceResult.FAILED, error = error)
             close(); throw error
+        }
+    }
+
+    /** Opens a stream on the final SSH host without listening on the phone. */
+    fun openLoopback(port: Int): SshStream {
+        require(port in 1..65535)
+        checkActive()
+        val connection = session ?: fail(ErrorCode.NOT_CONNECTED)
+        val channel = connection.openChannel("direct-tcpip") as ChannelDirectTCPIP
+        ownChannel(channel)
+        var opened = false
+        try {
+            channel.setHost("127.0.0.1")
+            channel.setPort(port)
+            channel.setOrgIPAddress("127.0.0.1")
+            channel.setOrgPort(0)
+            val stream = SshStream(channel) { commands.remove(channel) }
+            measured(ConnectionPhase.CHANNEL_OPEN) { channel.connect(10_000); checkActive() }
+            opened = true
+            return stream
+        } finally {
+            if (!opened) {
+                channel.disconnect()
+                commands.remove(channel)
+            }
         }
     }
 
