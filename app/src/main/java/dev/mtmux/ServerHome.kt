@@ -33,12 +33,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import dev.mtmux.core.*
+import dev.mtmux.orca.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
 private data class HomeRow(val snapshot: ServerSnapshot? = null, val refreshing: Boolean = false,
                            val progress: UiText = uiText(R.string.home_refreshing), val error: UiText? = null, val challenge: HostKeyChallenge? = null)
+private data class OrcaRow(val snapshot: InventorySnapshot? = null, val state: BackendConnectionState = BackendConnectionState.DISABLED,
+                           val refreshing: Boolean = false, val error: UiText? = null, val identityConflict: Boolean = false)
 private data class PendingHomeRefresh(val profile: ServerProfile, val automatic: Boolean, val verifyFingerprint: Boolean, val forceInterval: Boolean)
 
 private class HomeRefresh {
@@ -51,15 +54,21 @@ private class HomeRefresh {
 
 @Composable fun ServerHome(warmConnections: WarmConnectionPool<SshClient>, openSettings: Boolean = false, privacyDisplay: Boolean, onPrivacyDisplay: (Boolean) -> Unit, refreshOnEntry: Boolean, refreshProfileOnEntry: String? = null, onEntryHandled: () -> Unit, onOpen: (ServerProfile, RecentTask?, SshClient?) -> Unit,
                           onPreferences: (Int,Float,Boolean) -> Unit,
-                          appearance: AppAppearance, onAppearance: (AppAppearance) -> Unit, palette: AppPalette, onPalette: (AppPalette) -> Unit) {
+                          appearance: AppAppearance, onAppearance: (AppAppearance) -> Unit, palette: AppPalette, onPalette: (AppPalette) -> Unit,
+                          onOpenOrca: (ServerProfile, InventoryItem) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
     val privacySettings = remember { PrivacyDisplay(context) }
     val store = remember { ServerProfiles(context) }; val cache = remember { ServerCache(context) }
+    val orcaAuth = remember { OrcaAuthStore(context) }; val orcaCache = remember { OrcaInventoryCache(context) }
+    val backendRegistry = remember { BackendRegistry() }
     val doctorCache = remember { TmuxDoctorStore(context) }
     var doctorRevision by remember { mutableIntStateOf(0) }
+    var orcaAuthRevision by remember { mutableIntStateOf(0) }
     val organization = remember { ServerOrganization(context) }
     var folders by remember { mutableStateOf(organization.folders()) }
     var query by rememberSaveable { mutableStateOf("") }
+    var statusFilter by rememberSaveable { mutableStateOf("all") }
+    var projectView by rememberSaveable { mutableStateOf(false) }
     var sort by remember { mutableStateOf(organization.sort()) }
     var sortMenu by remember { mutableStateOf(false) }
     var folderMenu by remember { mutableStateOf<String?>(null) }
@@ -76,14 +85,18 @@ private class HomeRefresh {
     val settings = remember { context.getSharedPreferences("terminal-settings",0) }
     var profiles by remember { mutableStateOf(store.all()) }
     val rows = remember { mutableStateMapOf<String, HomeRow>() }
+    val orcaRows = remember { mutableStateMapOf<String, OrcaRow>() }
     val collapsed = remember { mutableStateMapOf<String, Boolean>() }
     val expandedWindows = remember { mutableStateMapOf<String, Boolean>() }
     val scope = rememberCoroutineScope(); val limit = remember { Semaphore(2) }
+    val orcaLimit = remember { Semaphore(3) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val pendingRefreshes = remember { linkedMapOf<String, PendingHomeRefresh>() }
     val clients = remember { mutableSetOf<SshClient>() }
     val jobs = remember { mutableMapOf<String, Job>() }
+    val orcaJobs = remember { mutableMapOf<String, Job>() }
     val revisions = remember { mutableMapOf<String, Int>() }
+    val orcaRevisions = remember { mutableMapOf<String, Int>() }
     val refreshes = remember { mutableMapOf<String, HomeRefresh>() }
     var opening by remember { mutableStateOf<String?>(null) }
     var openingJob by remember { mutableStateOf<Job?>(null) }
@@ -95,8 +108,10 @@ private class HomeRefresh {
     var delete by remember { mutableStateOf<ServerProfile?>(null) }
     var trust by remember { mutableStateOf<Pair<ServerProfile,HostKeyChallenge>?>(null) }
     var creatingTmux by remember { mutableStateOf<ServerProfile?>(null) }
+    var creatingOrca by remember { mutableStateOf<Pair<ServerProfile, List<WorkspaceRef>>?>(null) }
     var doctorInvitation by remember { mutableStateOf<ServerProfile?>(null) }
     var doctorProfile by remember { mutableStateOf<ServerProfile?>(null) }
+    var orcaDialogProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var doctorForCreate by remember { mutableStateOf(false) }
     val currentPage by rememberUpdatedState(page)
     var message by remember { mutableStateOf<UiText?>(null) }
@@ -106,7 +121,143 @@ private class HomeRefresh {
     var speed by remember { mutableFloatStateOf(savedScrollSpeed(settings)) }
     var touch by remember { mutableStateOf(settings.getBoolean("remoteTouch",true)) }
     fun preferences() { settings.edit().putInt("fontSize",font).putFloat("scrollSensitivity",speed).putBoolean("remoteTouch",touch).apply(); onPreferences(font,speed,touch) }
+    fun refreshOrca(profile: ServerProfile, automatic: Boolean = false, forceInterval: Boolean = false) {
+        if (!profile.enableOrca) {
+            orcaJobs.remove(profile.id)?.cancel()
+            backendRegistry.unregister(profile.id, BackendKind.ORCA)
+            orcaRows.remove(profile.id)
+            return
+        }
+        val routeRev = store.sshRouteRevision(profile)
+        val record = orcaAuth.record(profile.id)
+        val authGen = orcaAuth.generation(profile.id)
+        val cached = record?.let { orcaCache.read(profile.id, authGen, it.runtimeId) }
+        val localConflicts = orcaAuth.conflictingProfiles(profile.id)
+        if (record == null) {
+            orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
+            return
+        }
+        if (record.revoked) {
+            orcaRows[profile.id] = OrcaRow(cached, BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked), identityConflict = localConflicts.isNotEmpty())
+            return
+        }
+        if (record.verifiedRouteRevision != routeRev) {
+            orcaRows[profile.id] = OrcaRow(cached, BackendConnectionState.PAIRING_REQUIRED, error = uiText(R.string.orca_route_changed), identityConflict = localConflicts.isNotEmpty())
+            return
+        }
+        if (orcaRows[profile.id]?.state == BackendConnectionState.IDLE_STOPPED && automatic && !forceInterval) return
+        if (automatic && !AutomaticRefreshPolicy.allowsRefresh(
+                folderCollapsed = organization.folderOf(profile.id)?.let { organization.collapsed(it) } == true,
+                intervalElapsed = orcaCache.shouldRefresh(profile.id, routeRev),
+                forceInterval = forceInterval
+            )) return
+        if (orcaRows[profile.id]?.refreshing == true) return
+
+        val rev = (orcaRevisions[profile.id] ?: 0) + 1
+        orcaRevisions[profile.id] = rev
+        orcaRows[profile.id] = OrcaRow(orcaRows[profile.id]?.snapshot ?: cached, BackendConnectionState.SYNCING, refreshing = true, identityConflict = localConflicts.isNotEmpty())
+        orcaJobs[profile.id] = scope.launch {
+            orcaLimit.withPermit {
+                val connectionKey = store.connectionRevision(profile)
+                val device = runCatching { withContext(Dispatchers.IO) { orcaAuth.loadDevice(profile.id) } }.getOrNull()
+                if (device == null) {
+                    if (orcaRevisions[profile.id] == rev) {
+                        orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
+                    }
+                    return@withPermit
+                }
+                orcaCache.markAttempt(profile.id, routeRev)
+                val backend = OrcaSessionBackend(
+                    profileId = profile.id,
+                    registry = backendRegistry,
+                    loadTarget = {
+                        if (orcaAuth.generation(profile.id) != authGen) null
+                        else OrcaTargetConfig(profile.id, record.port, record.runtimeId, device)
+                    },
+                    acquireSsh = {
+                        withContext(Dispatchers.IO) {
+                            val pooled = warmConnections.take(connectionKey)
+                            val client = pooled ?: SshClient(object : PinStore {
+                                override fun get(endpoint: String) = pins.getString(endpoint, null)
+                            })
+                            clients.add(client)
+                            try {
+                                if (pooled != null) client.reportReuse()
+                                else client.connect(store.login(profile))
+                                client
+                            } catch (err: Exception) {
+                                clients.remove(client)
+                                client.close()
+                                throw err
+                            }
+                        }
+                    },
+                    releaseSsh = { ssh, reusable ->
+                        withContext(NonCancellable + Dispatchers.IO) {
+                            if (reusable && store.connectionRevision(profile) == connectionKey) {
+                                warmConnections.put(connectionKey, ssh)
+                            } else {
+                                ssh.close()
+                            }
+                            clients.remove(ssh)
+                        }
+                    }
+                )
+                backendRegistry.register(backend)
+                val outcome = runCatching { withContext(Dispatchers.IO) { backend.refresh() } }
+                if (orcaRevisions[profile.id] != rev) return@withPermit
+                if (orcaAuth.generation(profile.id) != authGen) {
+                    orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
+                    return@withPermit
+                }
+                outcome.onSuccess {
+                    val snap = backend.observeInventory().let { flow ->
+                        var latest: InventorySnapshot? = null
+                        if (flow is kotlinx.coroutines.flow.StateFlow<InventorySnapshot?>) latest = flow.value
+                        latest
+                    }
+                    if (snap != null) {
+                        val conflict = snap.identityConflict || orcaAuth.conflictingProfiles(profile.id).isNotEmpty()
+                        val stamped = snap.copy(identityConflict = conflict)
+                        withContext(Dispatchers.IO) {
+                            orcaCache.writeIfCurrent(profile.id, authGen, { orcaAuth.generation(profile.id) }, stamped)
+                        }
+                        orcaRows[profile.id] = OrcaRow(stamped, BackendConnectionState.READY, refreshing = false, identityConflict = conflict)
+                    } else {
+                        orcaRows[profile.id] = OrcaRow(cached, backend.connectionState.value, refreshing = false)
+                    }
+                }.onFailure { err ->
+                    if (err is CancellationException || (err is CodedError && err.code == ErrorCode.CANCELLED)) return@withPermit
+                    val state = backend.connectionState.value
+                    if (err is OrcaAuthRejectedException) {
+                        orcaAuth.markRevoked(profile.id)
+                        orcaCache.clear(profile.id)
+                        orcaRows[profile.id] = OrcaRow(null, BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked))
+                        return@withPermit
+                    }
+                    val errText = when (state) {
+                        BackendConnectionState.INCOMPATIBLE -> uiText(R.string.orca_incompatible)
+                        BackendConnectionState.IDLE_STOPPED -> uiText(R.string.orca_idle_stopped)
+                        BackendConnectionState.SERVICE_UNAVAILABLE -> uiText(R.string.orca_unavailable)
+                        else -> errorText(err)
+                    }
+                    orcaRows[profile.id] = OrcaRow(orcaRows[profile.id]?.snapshot ?: cached, state, refreshing = false, error = errText, identityConflict = localConflicts.isNotEmpty())
+                }
+            }
+        }
+    }
     fun refresh(profile: ServerProfile, automatic: Boolean = false, verifyFingerprint: Boolean = false, forceInterval: Boolean = false) {
+        if (profile.enableOrca && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            refreshOrca(profile, automatic = automatic, forceInterval = forceInterval)
+        } else if (!profile.enableOrca) {
+            orcaJobs.remove(profile.id)?.cancel()
+            backendRegistry.unregister(profile.id, BackendKind.ORCA)
+            orcaRows.remove(profile.id)
+        }
+        if (!profile.enableTmux) {
+            rows.remove(profile.id)
+            return
+        }
         if (automatic && (doctorInvitation?.id == profile.id || doctorProfile?.id == profile.id)) return
         if (automatic && doctorCache.blocked(profile.id,store.connectionRevision(profile),System.currentTimeMillis())) return
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
@@ -246,7 +397,9 @@ private class HomeRefresh {
                     refresh(profile,automatic=true,forceInterval=true)
                     refreshes[profile.id]?.finished
                 }
+                val waitingOrca = selected.mapNotNull { orcaJobs[it.id] }
                 waiting.forEach { it.await() }
+                waitingOrca.forEach { it.join() }
             } finally { pullRefreshing=false }
         }
     }
@@ -282,6 +435,8 @@ private class HomeRefresh {
     }
     BackHandler(enabled = opening != null) { openingJob?.cancel() }
     DisposableEffect(Unit) { onDispose {
+        orcaJobs.values.toList().forEach { it.cancel() }
+        backendRegistry.close()
         clients.toList().forEach { it.cancel() }
         refreshes.values.forEach { it.handedOff?.close(); it.handedOff = null }
     } }
@@ -326,7 +481,15 @@ private class HomeRefresh {
     DisposableEffect(lifecycle) {
         var stopped = false
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) { stopped = true; openingJob?.cancel(); jobs.values.toList().forEach { it.cancel() }; clients.toList().forEach { it.cancel() }; refreshes.values.forEach { it.handedOff?.close(); it.handedOff = null }; rows.keys.toList().forEach { id -> rows[id]?.let { rows[id] = it.copy(refreshing=false) } } }
+            if (event == Lifecycle.Event.ON_STOP) {
+                stopped = true; openingJob?.cancel()
+                jobs.values.toList().forEach { it.cancel() }
+                orcaJobs.values.toList().forEach { it.cancel() }
+                clients.toList().forEach { it.cancel() }
+                refreshes.values.forEach { it.handedOff?.close(); it.handedOff = null }
+                rows.keys.toList().forEach { id -> rows[id]?.let { rows[id] = it.copy(refreshing=false) } }
+                orcaRows.keys.toList().forEach { id -> orcaRows[id]?.let { orcaRows[id] = it.copy(refreshing=false) } }
+            }
             if (event == Lifecycle.Event.ON_RESUME && (stopped || pendingRefreshes.isNotEmpty())) { stopped = false; refreshOnResume() }
         }
         lifecycle.addObserver(observer)
@@ -341,17 +504,19 @@ private class HomeRefresh {
             "edit" -> ServerEditor(store, edit, warmConnections, onClose = { page = "home" }, onSaved = { saved, outcome ->
                 val newlyAdded=edit==null
                 jobs.remove(saved.id)?.cancel()
+                orcaJobs.remove(saved.id)?.cancel()
                 revisions[saved.id] = (revisions[saved.id] ?: 0) + 1
-                profiles = store.all(); organizationRevision++; rows.remove(saved.id); message = null; page = "home"
+                orcaRevisions[saved.id] = (orcaRevisions[saved.id] ?: 0) + 1
+                profiles = store.all(); organizationRevision++; rows.remove(saved.id); orcaRows.remove(saved.id); message = null; page = "home"
                 when (outcome) {
-                    ServerSaveOutcome.VERIFIED -> if(newlyAdded) doctorInvitation=saved else refresh(saved,automatic=true)
+                    ServerSaveOutcome.VERIFIED -> if(newlyAdded && saved.enableTmux) doctorInvitation=saved else refresh(saved,automatic=true)
                     ServerSaveOutcome.LOCAL -> refresh(saved, automatic = true)
                     ServerSaveOutcome.UNVERIFIED -> {
-                        val snapshot = runCatching { cache.clearTaskStates(saved) }.getOrNull() ?: cache.read(saved)
-                        rows[saved.id] = HomeRow(snapshot, error = uiText(R.string.home_saved_unverified))
-                        // Respect the user's offline save: retry only through an explicit action
-                        // or the normal later refresh policy, not immediately after closing the editor.
-                        runCatching { cache.markAttempt(saved) }
+                        if (saved.enableTmux) {
+                            val snapshot = runCatching { cache.clearTaskStates(saved) }.getOrNull() ?: cache.read(saved)
+                            rows[saved.id] = HomeRow(snapshot, error = uiText(R.string.home_saved_unverified))
+                            runCatching { cache.markAttempt(saved) }
+                        }
                     }
                 }
             })
@@ -395,19 +560,65 @@ private class HomeRefresh {
                 }
                 message?.let { NoticeStrip(it.string(),Tone.DANGER,UiSymbol.ALERT_CIRCLE,Modifier.padding(start=4.dp,end=4.dp,top=8.dp)) }
                 // Counts of tasks that need the user, from the same cached snapshots as the dots.
-                val summaryRows = profiles.map { profile -> rows[profile.id] ?: HomeRow(cache.read(profile)) }
+                val hasAnyOrca = profiles.any { it.enableOrca }
+                val summaryRows = profiles.map { profile -> rows[profile.id] ?: HomeRow(if (profile.enableTmux) cache.read(profile) else null) }
+                val summaryOrca = remember(profiles, orcaRows.toMap(), orcaAuthRevision) {
+                    profiles.associate { p ->
+                        val existing = orcaRows[p.id]
+                        if (existing != null) p.id to existing
+                        else if (!p.enableOrca) p.id to OrcaRow()
+                        else {
+                            val rec = orcaAuth.record(p.id)
+                            val gen = orcaAuth.generation(p.id)
+                            val snap = rec?.let { orcaCache.read(p.id, gen, it.runtimeId) }
+                            val st = when {
+                                rec == null -> BackendConnectionState.PAIRING_REQUIRED
+                                rec.revoked -> BackendConnectionState.REVOKED
+                                else -> BackendConnectionState.DISABLED
+                            }
+                            p.id to OrcaRow(snap, st, identityConflict = orcaAuth.conflictingProfiles(p.id).isNotEmpty())
+                        }
+                    }
+                }
                 // Same rule as the card dots: a fresh snapshot is stamped after the last minute tick,
                 // so the clock must be re-read when any snapshot changes, or new readings count as gray.
                 val summaryNow = remember(statusClock, summaryRows.map { it.snapshot }) { System.currentTimeMillis() }
                 val summary = summaryRows.flatMap { row ->
-                    if(row.error!=null) emptyList() else row.snapshot?.let { s -> s.tasks.map { s.taskState(it,summaryNow) } }.orEmpty() }
+                    if(row.error!=null) emptyList() else row.snapshot?.let { s -> s.tasks.map { s.taskState(it,summaryNow) } }.orEmpty()
+                } + summaryOrca.values.flatMap { row ->
+                    if (row.error != null) emptyList() else row.snapshot?.items.orEmpty().map { it.state.toTaskState() }
+                }
                 val attentionCount = summary.count { it==TaskState.ATTENTION }; val runningCount = summary.count { it==TaskState.RUNNING }
                 if(attentionCount+runningCount>0) Row(Modifier.padding(start=4.dp,top=10.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                     if(attentionCount>0) SummaryChip(stringResource(R.string.home_summary_attention,attentionCount),StatusColors.attention(),true)
                     if(runningCount>0) SummaryChip(stringResource(R.string.home_summary_running,runningCount),StatusColors.running(),false)
                 }
+                if (hasAnyOrca) {
+                    Row(Modifier.fillMaxWidth().padding(start=4.dp,end=4.dp,top=8.dp), horizontalArrangement=Arrangement.spacedBy(6.dp), verticalAlignment=Alignment.CenterVertically) {
+                        val filters = listOf(
+                            "all" to R.string.home_filter_all,
+                            "attention" to R.string.home_filter_attention,
+                            "running" to R.string.home_filter_running,
+                            "completed" to R.string.home_filter_completed,
+                            "offline" to R.string.home_filter_offline
+                        )
+                        Row(Modifier.weight(1f), horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                            filters.forEach { (key, labelRes) ->
+                                FilterChip(
+                                    selected = statusFilter == key,
+                                    onClick = { statusFilter = key },
+                                    label = { Text(stringResource(labelRes), style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                                    modifier = Modifier.testTag("filter-$key")
+                                )
+                            }
+                        }
+                        TextButton(onClick = { projectView = !projectView }, modifier = Modifier.testTag("toggle-project-view")) {
+                            Text(stringResource(if (projectView) R.string.home_view_servers else R.string.home_view_projects), style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
                 HomePullRefresh(pullRefreshing,
-                    enabled=menu==null && folderMenu==null && !sortMenu && !folderDialog && deletingFolder==null && movingServer==null && delete==null && trust==null && doctorProfile==null && doctorInvitation==null && creatingTmux==null && opening==null,
+                    enabled=menu==null && folderMenu==null && !sortMenu && !folderDialog && deletingFolder==null && movingServer==null && delete==null && trust==null && doctorProfile==null && doctorInvitation==null && creatingTmux==null && creatingOrca==null && orcaDialogProfile==null && opening==null,
                     onRefresh={pullRefresh()},modifier=Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 if(profiles.isEmpty() && folders.isEmpty()) Surface(Modifier.fillMaxWidth().padding(top=32.dp,start=4.dp,end=4.dp),shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.surface) {
@@ -429,8 +640,28 @@ private class HomeRefresh {
                         val folderMatch = search.isNotEmpty() && folderId != null && folderTitle.contains(search,ignoreCase=true)
                         val allMembers = ordered.filter { memberships[it.id] == folderId }
                         val members = allMembers.filter { profile ->
-                            search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
-                                (rows[profile.id]?.snapshot ?: cache.read(profile))?.tasks?.any { it.matchesSearch(search) } == true
+                            val orcaRow = summaryOrca[profile.id]
+                            val tmuxRow = rows[profile.id] ?: HomeRow(if (profile.enableTmux) cache.read(profile) else null)
+                            val matchesText = search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
+                                tmuxRow.snapshot?.tasks?.any { it.matchesSearch(search) } == true ||
+                                orcaRow?.snapshot?.items?.any {
+                                    it.title.contains(search, ignoreCase = true) ||
+                                        it.subtitle.orEmpty().contains(search, ignoreCase = true) ||
+                                        it.workspace?.name.orEmpty().contains(search, ignoreCase = true)
+                                } == true
+                            val matchesFilter = when (statusFilter) {
+                                "all" -> true
+                                "offline" -> tmuxRow.error != null || orcaRow?.error != null ||
+                                    orcaRow?.state in setOf(BackendConnectionState.SERVICE_UNAVAILABLE, BackendConnectionState.IDLE_STOPPED, BackendConnectionState.ERROR)
+                                "attention" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.ATTENTION } == true ||
+                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.ATTENTION } == true
+                                "running" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.RUNNING } == true ||
+                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.RUNNING } == true
+                                "completed" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.COMPLETED } == true ||
+                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.COMPLETED } == true
+                                else -> true
+                            }
+                            matchesText && matchesFilter
                         }
                         val showGroup = if(search.isEmpty()) folderId != null || members.isNotEmpty() else members.isNotEmpty() || folderMatch
                         if(showGroup) hasResults = true
@@ -460,8 +691,11 @@ private class HomeRefresh {
                             if(!folderFolded && members.isEmpty()) Text(stringResource(R.string.home_folder_empty),Modifier.padding(horizontal=12.dp,vertical=8.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                             if(!folderFolded) members.forEach { profile -> key(profile.id) {
 
-                        val state = rows[profile.id] ?: HomeRow(cache.read(profile))
-                        val tmuxBlocked=doctorCache.blocked(profile.id,store.connectionRevision(profile),doctorClock)
+                        val state = if (profile.enableTmux) (rows[profile.id] ?: HomeRow(cache.read(profile))) else HomeRow()
+                        val orcaState = if (profile.enableOrca) (summaryOrca[profile.id] ?: OrcaRow()) else OrcaRow()
+                        val anyRefreshing = state.refreshing || orcaState.refreshing
+                        val dualBackend = profile.enableTmux && profile.enableOrca
+                        val tmuxBlocked=profile.enableTmux && doctorCache.blocked(profile.id,store.connectionRevision(profile),doctorClock)
                         // The minute tick invalidates expired colors; a new snapshot must use NOW,
                         // not the previous tick (which predates the snapshot and made it gray for up to 60s).
                         val stateNow = remember(statusClock, state.snapshot) { System.currentTimeMillis() }
@@ -470,7 +704,7 @@ private class HomeRefresh {
                             shape=RoundedCornerShape(18.dp),color=MaterialTheme.colorScheme.surface,
                             border=if(menu==profile.id) BorderStroke(2.dp,MaterialTheme.colorScheme.primary) else null) {
                         Box {
-                        if(state.refreshing) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).align(Alignment.TopCenter),trackColor=Color.Transparent)
+                        if(anyRefreshing) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp).align(Alignment.TopCenter),trackColor=Color.Transparent)
                         Column {
                             Row(Modifier.padding(start=18.dp,end=2.dp,top=6.dp,bottom=6.dp),verticalAlignment=Alignment.CenterVertically) {
                                 Column(Modifier.weight(1f).heightIn(min=48.dp).clickable(enabled=search.isEmpty()) { collapsed[profile.id]=!folded;cache.collapse(profile.id,!folded) },verticalArrangement=Arrangement.Center) {
@@ -480,22 +714,29 @@ private class HomeRefresh {
                                         val muted=MaterialTheme.colorScheme.onSurfaceVariant
                                         when {
                                             state.refreshing -> {CircularProgressIndicator(Modifier.size(10.dp),strokeWidth=1.5.dp);Text(state.progress.string(),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary,maxLines=1,overflow=TextOverflow.Ellipsis)}
+                                            orcaState.refreshing -> {CircularProgressIndicator(Modifier.size(10.dp),strokeWidth=1.5.dp);Text(stringResource(R.string.orca_syncing),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary,maxLines=1,overflow=TextOverflow.Ellipsis)}
                                             state.error!=null && state.challenge==null -> {AppIcon(UiSymbol.ALERT_CIRCLE,modifier=Modifier.size(12.dp),tint=StatusColors.attention());Text(state.error.string()+if(state.snapshot!=null) stringResource(R.string.home_showing_cache) else "",style=MaterialTheme.typography.labelSmall,color=StatusColors.attention(),maxLines=2,overflow=TextOverflow.Ellipsis)}
                                             tmuxBlocked -> {AppIcon(UiSymbol.ALERT,modifier=Modifier.size(12.dp),tint=StatusColors.running());Text(stringResource(R.string.doctor_unavailable_short),style=MaterialTheme.typography.labelSmall,color=StatusColors.running(),maxLines=1)}
-                                            else -> state.snapshot?.let { snapshot ->
-                                                val time=java.text.SimpleDateFormat("HH:mm",java.util.Locale.ROOT).format(java.util.Date(snapshot.updatedAt))
-                                                val fullTime=java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(snapshot.updatedAt))
-                                                val updatedLabel=stringResource(R.string.home_updated_at,fullTime)
-                                                Text(time,Modifier.semantics {contentDescription=updatedLabel}.testTag("server-updated-${profile.id}"),style=MaterialTheme.typography.labelSmall,color=muted)
-                                            } ?: Text(stringResource(R.string.home_no_cache),style=MaterialTheme.typography.labelSmall,color=muted,maxLines=1)
+                                            else -> {
+                                                val updatedAt = listOfNotNull(state.snapshot?.updatedAt, orcaState.snapshot?.updatedAt).maxOrNull()
+                                                if (updatedAt != null) {
+                                                    val time=java.text.SimpleDateFormat("HH:mm",java.util.Locale.ROOT).format(java.util.Date(updatedAt))
+                                                    val fullTime=java.text.SimpleDateFormat("MM-dd HH:mm",java.util.Locale.ROOT).format(java.util.Date(updatedAt))
+                                                    val updatedLabel=stringResource(R.string.home_updated_at,fullTime)
+                                                    Text(time,Modifier.semantics {contentDescription=updatedLabel}.testTag("server-updated-${profile.id}"),style=MaterialTheme.typography.labelSmall,color=muted)
+                                                } else {
+                                                    Text(stringResource(R.string.home_no_cache),style=MaterialTheme.typography.labelSmall,color=muted,maxLines=1)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                                 AppIconButton(UiSymbol.TERMINAL,openSshLabel,{open(profile,null)},Modifier.testTag("ssh-${profile.id}"),tone=IconTone.ACCENT)
-                                AppIconButton(UiSymbol.PLUS,stringResource(R.string.home_new_tmux),{requestNewTmux(profile)},Modifier.testTag("new-tmux-${profile.id}"),enabled=!tmuxBlocked)
-                                AppIconButton(UiSymbol.REFRESH,refreshServerLabel,{refresh(profile)},Modifier.testTag("refresh-${profile.id}"),enabled=!state.refreshing) {
-                                    if(state.refreshing) CircularProgressIndicator(Modifier.size(15.dp),strokeWidth=2.dp)
-                                    else AppIcon(UiSymbol.REFRESH,modifier=Modifier.size(17.dp),tint=if(state.error!=null && state.challenge==null) StatusColors.attention() else LocalContentColor.current)
+                                if (profile.enableTmux) AppIconButton(UiSymbol.PLUS,stringResource(R.string.home_new_tmux),{requestNewTmux(profile)},Modifier.testTag("new-tmux-${profile.id}"),enabled=!tmuxBlocked)
+                                else if (profile.enableOrca) AppIconButton(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{creatingOrca = profile to orcaState.snapshot?.workspaces.orEmpty()},Modifier.testTag("new-orca-${profile.id}"),enabled=orcaState.state == BackendConnectionState.READY && !orcaState.snapshot?.workspaces.isNullOrEmpty())
+                                AppIconButton(UiSymbol.REFRESH,refreshServerLabel,{refresh(profile)},Modifier.testTag("refresh-${profile.id}"),enabled=!anyRefreshing) {
+                                    if(anyRefreshing) CircularProgressIndicator(Modifier.size(15.dp),strokeWidth=2.dp)
+                                    else AppIcon(UiSymbol.REFRESH,modifier=Modifier.size(17.dp),tint=if((state.error!=null && state.challenge==null) || orcaState.error!=null) StatusColors.attention() else LocalContentColor.current)
                                 }
                                 AppIconButton(UiSymbol.MORE,moreLabel,{menu=profile.id},Modifier.testTag("more-${profile.id}"),tone=IconTone.PLAIN,size=26.dp)
                             }
@@ -511,31 +752,96 @@ private class HomeRefresh {
                                 if(state.challenge.changed) UiSymbol.SHIELD_ALERT else UiSymbol.SHIELD,Modifier.padding(start=10.dp,end=10.dp,bottom=10.dp).clickable{trust=profile to state.challenge},
                                 action=DialogAction(stringResource(R.string.home_check_fingerprint),{trust=profile to state.challenge}))
                             if(!folded) {
-                                val tasks = state.snapshot?.tasks.orEmpty().filter { search.isEmpty() || folderMatch || profile.matchesSearch(search) || it.matchesSearch(search) }
-                                if(tasks.isEmpty() && state.snapshot!=null && !state.refreshing && state.error==null) {
-                                    HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                    Text(stringResource(R.string.home_no_sessions),Modifier.padding(horizontal=16.dp,vertical=14.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                                val last = recent.firstOrNull { it.profileId==profile.id }
-                                tasks.groupBy { it.binding!!.identity.split(':').slice(2..3).joinToString(":") }.forEach { (id, group) ->
-                                    val expanded=search.isNotEmpty() || expandedWindows[profile.id+id]==true
-                                    HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                    Row(Modifier.fillMaxWidth().heightIn(min=46.dp).clickable {if(group.size==1) open(profile,group.first()) else expandedWindows[profile.id+id]=!expanded}
-                                        .testTag("task-${profile.id}-${group.first().binding!!.pane}").padding(start=16.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically) {
-                                        TaskStatusDot(TaskStates.aggregate(group.map { if(state.error==null) state.snapshot?.taskState(it,stateNow) ?: TaskState.UNKNOWN else TaskState.UNKNOWN }),"task-status-${profile.id}-${group.first().binding!!.pane}")
-                                        Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
-                                        Text(group.first().sessionName,Modifier.weight(1f,fill=false),color=MaterialTheme.colorScheme.onSurface,style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium),maxLines=1,overflow=TextOverflow.Ellipsis)
-                                        val window=group.first().windowName.removeSuffix(" · ${group.first().sessionName}").takeIf { it!=group.first().sessionName }
-                                        if(window!=null) Text("  $window",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
-                                        if(group.any { it.identity==last?.identity }) Surface(Modifier.padding(start=8.dp),shape=RoundedCornerShape(5.dp),color=MaterialTheme.colorScheme.primary.copy(alpha=.14f)) {
-                                            Text(stringResource(R.string.home_last_used),Modifier.padding(horizontal=6.dp,vertical=1.dp),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary)
-                                        }
-                                        }
-                                        if(group.size>1) Text("${group.size}",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                                        AppIcon(if(group.size>1 && expanded) UiSymbol.DOWN else UiSymbol.NEXT,modifier=Modifier.size(16.dp).testTag("task-next-${profile.id}-${group.first().binding!!.pane}"),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (profile.enableTmux) {
+                                    if (dualBackend) {
+                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                        Text(stringResource(R.string.tmux_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    val paneGuide=MaterialTheme.colorScheme.outlineVariant
-                                    if(group.size>1 && expanded) Column(Modifier.padding(start=24.dp,bottom=6.dp).drawBehind { drawLine(paneGuide,Offset(0f,0f),Offset(0f,size.height),2.dp.toPx()) }) { group.forEach { task -> Row(Modifier.fillMaxWidth().heightIn(min=40.dp).clickable{open(profile,task)}.testTag("pane-${profile.id}-${task.binding!!.pane}").padding(start=14.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically){TaskStatusDot(if(state.error==null) state.snapshot?.taskState(task,stateNow) ?: TaskState.UNKNOWN else TaskState.UNKNOWN,"pane-status-${profile.id}-${task.binding!!.pane}");Text(stringResource(R.string.home_pane, task.binding!!.pane),Modifier.weight(1f),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);AppIcon(UiSymbol.NEXT,modifier=Modifier.size(15.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)} } }
+                                    val tasks = state.snapshot?.tasks.orEmpty().filter { search.isEmpty() || folderMatch || profile.matchesSearch(search) || it.matchesSearch(search) }
+                                    if(tasks.isEmpty() && state.snapshot!=null && !state.refreshing && state.error==null) {
+                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                        Text(stringResource(R.string.home_no_sessions),Modifier.padding(horizontal=16.dp,vertical=14.dp),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    val last = recent.firstOrNull { it.profileId==profile.id }
+                                    tasks.groupBy { it.binding!!.identity.split(':').slice(2..3).joinToString(":") }.forEach { (id, group) ->
+                                        val expanded=search.isNotEmpty() || expandedWindows[profile.id+id]==true
+                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                        Row(Modifier.fillMaxWidth().heightIn(min=46.dp).clickable {if(group.size==1) open(profile,group.first()) else expandedWindows[profile.id+id]=!expanded}
+                                            .testTag("task-${profile.id}-${group.first().binding!!.pane}").padding(start=16.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically) {
+                                            TaskStatusDot(TaskStates.aggregate(group.map { if(state.error==null) state.snapshot?.taskState(it,stateNow) ?: TaskState.UNKNOWN else TaskState.UNKNOWN }),"task-status-${profile.id}-${group.first().binding!!.pane}")
+                                            Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically) {
+                                            Text(group.first().sessionName,Modifier.weight(1f,fill=false),color=MaterialTheme.colorScheme.onSurface,style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium),maxLines=1,overflow=TextOverflow.Ellipsis)
+                                            val window=group.first().windowName.removeSuffix(" · ${group.first().sessionName}").takeIf { it!=group.first().sessionName }
+                                            if(window!=null) Text("  $window",style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                            if(group.any { it.identity==last?.identity }) Surface(Modifier.padding(start=8.dp),shape=RoundedCornerShape(5.dp),color=MaterialTheme.colorScheme.primary.copy(alpha=.14f)) {
+                                                Text(stringResource(R.string.home_last_used),Modifier.padding(horizontal=6.dp,vertical=1.dp),style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary)
+                                            }
+                                            }
+                                            if(group.size>1) Text("${group.size}",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                            AppIcon(if(group.size>1 && expanded) UiSymbol.DOWN else UiSymbol.NEXT,modifier=Modifier.size(16.dp).testTag("task-next-${profile.id}-${group.first().binding!!.pane}"),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        val paneGuide=MaterialTheme.colorScheme.outlineVariant
+                                        if(group.size>1 && expanded) Column(Modifier.padding(start=24.dp,bottom=6.dp).drawBehind { drawLine(paneGuide,Offset(0f,0f),Offset(0f,size.height),2.dp.toPx()) }) { group.forEach { task -> Row(Modifier.fillMaxWidth().heightIn(min=40.dp).clickable{open(profile,task)}.testTag("pane-${profile.id}-${task.binding!!.pane}").padding(start=14.dp,end=12.dp),verticalAlignment=Alignment.CenterVertically){TaskStatusDot(if(state.error==null) state.snapshot?.taskState(task,stateNow) ?: TaskState.UNKNOWN else TaskState.UNKNOWN,"pane-status-${profile.id}-${task.binding!!.pane}");Text(stringResource(R.string.home_pane, task.binding!!.pane),Modifier.weight(1f),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant);AppIcon(UiSymbol.NEXT,modifier=Modifier.size(15.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)} } }
+                                    }
+                                }
+                                if (profile.enableOrca) {
+                                    if (dualBackend) {
+                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                        Text(stringResource(R.string.orca_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.primary)
+                                    }
+                                    if (orcaState.identityConflict) {
+                                        NoticeStrip(stringResource(R.string.orca_identity_conflict), Tone.DANGER, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
+                                    }
+                                    if (orcaState.snapshot?.unverifiedVersion == true && !orcaState.snapshot.serverVersion.isNullOrBlank()) {
+                                        NoticeStrip(stringResource(R.string.orca_unverified_version, orcaState.snapshot.serverVersion!!), Tone.WARNING, UiSymbol.INFO, Modifier.padding(horizontal=10.dp, vertical=4.dp))
+                                    }
+                                    if (orcaState.state == BackendConnectionState.PAIRING_REQUIRED || orcaState.state == BackendConnectionState.REVOKED) {
+                                        NoticeStrip(
+                                            orcaState.error?.string() ?: stringResource(R.string.orca_pairing_required),
+                                            if (orcaState.state == BackendConnectionState.REVOKED) Tone.DANGER else Tone.ACCENT,
+                                            UiSymbol.KEY,
+                                            Modifier.padding(horizontal=10.dp, vertical=6.dp).clickable { orcaDialogProfile = profile },
+                                            action = DialogAction(stringResource(R.string.orca_menu_auth), { orcaDialogProfile = profile })
+                                        )
+                                    } else if (orcaState.error != null) {
+                                        NoticeStrip(orcaState.error.string(), Tone.WARNING, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
+                                    }
+                                    val orcaItems = orcaState.snapshot?.items.orEmpty().filter { item ->
+                                        search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
+                                            item.title.contains(search, ignoreCase = true) ||
+                                            item.subtitle.orEmpty().contains(search, ignoreCase = true) ||
+                                            item.workspace?.name.orEmpty().contains(search, ignoreCase = true)
+                                    }
+                                    if (orcaItems.isEmpty() && orcaState.snapshot != null && !orcaState.refreshing && orcaState.error == null) {
+                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                        Text(stringResource(R.string.orca_no_sessions), Modifier.padding(horizontal=16.dp, vertical=14.dp), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                    val groupedOrca = if (projectView) orcaItems.groupBy { it.workspace?.name ?: "" } else mapOf("" to orcaItems)
+                                    groupedOrca.forEach { (wsName, items) ->
+                                        if (projectView && wsName.isNotEmpty()) {
+                                            HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                            Text(privacySettings.maskPath(wsName, privacyDisplay), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                        items.forEach { item ->
+                                            HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
+                                            Row(
+                                                Modifier.fillMaxWidth().heightIn(min=46.dp)
+                                                    .clickable { onOpenOrca(profile, item) }
+                                                    .testTag("orca-${profile.id}-${item.ref.handle ?: item.ref.stableId}")
+                                                    .padding(start=16.dp, end=12.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                TaskStatusDot(if (orcaState.error == null) item.state.toTaskState() else TaskState.UNKNOWN, "orca-status-${profile.id}-${item.ref.stableId}")
+                                                Column(Modifier.weight(1f)) {
+                                                    Text(item.title, color=MaterialTheme.colorScheme.onSurface, style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium), maxLines=1, overflow=TextOverflow.Ellipsis)
+                                                    item.subtitle?.let { sub ->
+                                                        Text(privacySettings.maskPath(sub, privacyDisplay), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant, maxLines=1, overflow=TextOverflow.Ellipsis)
+                                                    }
+                                                }
+                                                AppIcon(UiSymbol.NEXT, modifier=Modifier.size(16.dp), tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -545,8 +851,17 @@ private class HomeRefresh {
                             val lastDoctor=doctorCache.report(profile.id,store.connectionRevision(profile))?.checkedAt
                             SheetHeader(privacySettings.label(profile, privacyDisplay),listOfNotNull(memberships[profile.id]?.let { id -> folders.firstOrNull { it.id==id }?.name } ?: ungroupedLabel,
                                 if(tmuxBlocked) stringResource(R.string.doctor_unavailable_short) else null).joinToString(" · "),UiSymbol.SERVER)
-                            SheetAction(UiSymbol.SPARKLE,stringResource(R.string.doctor_title),{menu=null;doctorForCreate=false;doctorProfile=profile},Modifier.testTag("doctor-${profile.id}"),highlighted=true,
-                                trailing=lastDoctor?.let { stringResource(R.string.doctor_last_checked,java.text.SimpleDateFormat("HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))) })
+                            if (profile.enableTmux) {
+                                SheetAction(UiSymbol.SPARKLE,stringResource(R.string.doctor_title),{menu=null;doctorForCreate=false;doctorProfile=profile},Modifier.testTag("doctor-${profile.id}"),highlighted=true,
+                                    trailing=lastDoctor?.let { stringResource(R.string.doctor_last_checked,java.text.SimpleDateFormat("HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))) })
+                            }
+                            if (profile.enableOrca) {
+                                val orcaWorkspaces = orcaState.snapshot?.workspaces.orEmpty()
+                                if (orcaState.state == BackendConnectionState.READY && orcaWorkspaces.isNotEmpty()) {
+                                    SheetAction(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{menu=null;creatingOrca = profile to orcaWorkspaces},Modifier.testTag("new-orca-menu-${profile.id}"))
+                                }
+                                SheetAction(UiSymbol.SERVER,stringResource(R.string.orca_menu_auth),{menu=null;orcaDialogProfile=profile},Modifier.testTag("orca-auth-${profile.id}"),highlighted=!profile.enableTmux)
+                            }
                             SheetAction(UiSymbol.EDIT,stringResource(R.string.home_edit_server),{menu=null;edit=profile;page="edit"})
                             SheetAction(UiSymbol.SHIELD,stringResource(R.string.home_verify_host),{menu=null;state.challenge?.let { trust=profile to it } ?: refresh(profile,verifyFingerprint=true)},Modifier.testTag("verify-host-${profile.id}"))
                             SheetAction(UiSymbol.FOLDER,stringResource(R.string.home_move_to_folder),{menu=null;movingServer=profile},
@@ -593,8 +908,35 @@ private class HomeRefresh {
     delete?.let { profile -> AppDialog(onDismiss={delete=null},title=stringResource(R.string.delete_server_title, privacySettings.label(profile, privacyDisplay)),
         icon=UiSymbol.SERVER,tone=Tone.DANGER,
         confirm=DialogAction(stringResource(R.string.common_delete),{
-            runCatching { store.delete(profile.id);revisions[profile.id]=(revisions[profile.id] ?: 0)+1;jobs.remove(profile.id)?.cancel();profiles=store.all();rows.remove(profile.id);delete=null }.onFailure { message=uiText(R.string.delete_server_failed) }
+            runCatching {
+                store.delete(profile.id)
+                revisions[profile.id]=(revisions[profile.id] ?: 0)+1
+                orcaRevisions[profile.id]=(orcaRevisions[profile.id] ?: 0)+1
+                jobs.remove(profile.id)?.cancel()
+                orcaJobs.remove(profile.id)?.cancel()
+                backendRegistry.unregisterProfile(profile.id)
+                profiles=store.all();rows.remove(profile.id);orcaRows.remove(profile.id);delete=null
+            }.onFailure { message=uiText(R.string.delete_server_failed) }
         },danger=true),dismiss=DialogAction(stringResource(R.string.common_cancel),{delete=null})) }
+    orcaDialogProfile?.let { profile ->
+        key(profile.id) {
+            OrcaPairingDialog(
+                profile = profile,
+                store = store,
+                authStore = orcaAuth,
+                orcaCache = orcaCache,
+                warmConnections = warmConnections,
+                privacyDisplay = privacyDisplay,
+                onTrustRequired = { trust = profile to it },
+                onChanged = {
+                    orcaAuthRevision++
+                    orcaRows.remove(profile.id)
+                    refreshOrca(profile, automatic = false, forceInterval = true)
+                },
+                onDismiss = { orcaDialogProfile = null }
+            )
+        }
+    }
     doctorInvitation?.let { profile -> TmuxDoctorInvitation(
         onRun={doctorInvitation=null;doctorForCreate=false;doctorProfile=profile},
         onSkip={doctorInvitation=null;refresh(profile,automatic=true)}) }
@@ -605,6 +947,23 @@ private class HomeRefresh {
         onCreateReady={doctorProfile=null;doctorRevision++;creatingTmux=profile})} }
     creatingTmux?.let { profile -> NewTmuxDialog(profile, warmConnections, onDismiss={mayHaveChanged -> creatingTmux=null;doctorRevision++;if(mayHaveChanged) refresh(profile)},
         onTrustRequired={trust=profile to it},onCreated={task,client -> creatingTmux=null;doctorRevision++;onOpen(profile,task,client)}) }
+    creatingOrca?.let { (profile, workspaces) ->
+        OrcaNewTerminalDialog(
+            profile = profile,
+            workspaces = workspaces,
+            store = store,
+            authStore = orcaAuth,
+            warmConnections = warmConnections,
+            privacyDisplay = privacyDisplay,
+            onTrustRequired = { trust = profile to it },
+            onCreated = { createdItem ->
+                creatingOrca = null
+                refreshOrca(profile, automatic = false, forceInterval = true)
+                onOpenOrca(profile, createdItem)
+            },
+            onDismiss = { creatingOrca = null }
+        )
+    }
     trust?.let { (profile, item) -> ProtectSensitiveContent(); HostKeyDialog(item,onDismiss={trust=null},
         onTrust={pins.edit().putString(item.endpoint,item.key).apply();trust=null;refresh(profile)}) }
 }
