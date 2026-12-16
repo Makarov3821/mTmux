@@ -23,6 +23,10 @@ let remoteTouch = true;
 let wideTablesAvailable = false;
 let scrollSensitivity = 1;
 let scrollFrame = 0;
+let fixedCols = 0;
+let fixedRows = 0;
+let panX = 0;
+let suppressAutoReplies = false;
 function cancelGesture() {
   gesture = null;
   if (scrollFrame) cancelAnimationFrame(scrollFrame);
@@ -58,19 +62,51 @@ terminal.onCursorMove(positionComposition);
 terminal.onResize(positionComposition);
 terminal.onData(data => {
   if (draftData !== null) { draftData.push(data); return; }
+  if (suppressAutoReplies) return;
   if (connected) NativeTerminal.input(connectionToken, data);
 });
 terminal.onBinary(data => {
+  if (suppressAutoReplies) return;
   if (connected) NativeTerminal.binaryInput(connectionToken, btoa(data));
 });
 terminal.onResize(({cols, rows}) => NativeTerminal.resize(cols, rows));
-new ResizeObserver(() => fit.fit()).observe(document.getElementById('terminal'));
+new ResizeObserver(() => {
+  if (fixedCols > 0 && fixedRows > 0) updateVisibleArea();
+  else fit.fit();
+}).observe(document.getElementById('terminal'));
 window.receive = (base64, id, token = connectionToken) => {
   writes = writes.then(() => new Promise(resolve => {
     if (token !== connectionToken) { NativeTerminal.ack(id); resolve(); return; }
     fileLinks.invalidate();
     terminal.write(TerminalProtocol.decode(base64), () => { NativeTerminal.ack(id); resolve(); });
   }));
+};
+window.receiveSnapshot = (base64, id, token = connectionToken) => {
+  writes = writes.then(() => new Promise(resolve => {
+    if (token !== connectionToken) { NativeTerminal.ack(id); resolve(); return; }
+    fileLinks.invalidate();
+    suppressAutoReplies = true;
+    terminal.reset();
+    terminal.write(TerminalProtocol.decode(base64), () => {
+      suppressAutoReplies = false;
+      NativeTerminal.ack(id);
+      resolve();
+    });
+  }));
+};
+window.setFixedGeometry = (cols, rows) => {
+  const c = Math.max(0, Math.floor(Number(cols) || 0));
+  const r = Math.max(0, Math.floor(Number(rows) || 0));
+  fixedCols = c;
+  fixedRows = r;
+  panX = 0;
+  if (fixedCols > 0 && fixedRows > 0) {
+    terminal.resize(fixedCols, fixedRows);
+    updateVisibleArea();
+  } else {
+    updateVisibleArea();
+    fit.fit();
+  }
 };
 window.setConnection = (token, tablesAvailable = false) => {
   cancelGesture();
@@ -112,14 +148,29 @@ window.sendDraft = (text, token, id, enter) => {
   finally { draftData = null; }
   NativeTerminal.draftInput(token, id, data + (enter ? '\r' : ''));
 };
-window.setFont = size => { terminal.options.fontSize = size; fit.fit(); };
+window.setFont = size => {
+  terminal.options.fontSize = size;
+  if (fixedCols > 0 && fixedRows > 0) {
+    terminal.resize(fixedCols, fixedRows);
+    updateVisibleArea();
+  } else {
+    fit.fit();
+  }
+};
 window.copySelection = () => NativeTerminal.copy(terminal.getSelection());
 let visibleHeight = window.innerHeight;
 let revealBottom = false;
 let inputFocused = false;
+function maxPanX() {
+  if (fixedCols <= 0 || fixedRows <= 0) return 0;
+  const s = terminal.element.querySelector('.xterm-screen');
+  if (!s) return 0;
+  return Math.max(0, s.scrollWidth - window.innerWidth);
+}
 function updateVisibleArea() {
-  const offset = revealBottom ? Math.max(0, window.innerHeight - visibleHeight) : 0;
-  document.getElementById('terminal').style.transform = `translateY(-${offset}px)`;
+  const offsetY = revealBottom ? Math.max(0, window.innerHeight - visibleHeight) : 0;
+  panX = Math.max(0, Math.min(maxPanX(), panX));
+  document.getElementById('terminal').style.transform = `translate(${-panX}px, ${-offsetY}px)`;
 }
 window.setVisibleHeight = height => {
   visibleHeight = Math.max(1, Number(height) || window.innerHeight);
@@ -249,8 +300,8 @@ function drainScroll() {
 container.addEventListener('touchstart', event => {
   cancelGesture();
   gesture = event.touches.length === 1 ? {x: event.touches[0].clientX,
-    y: event.touches[0].clientY, lastY: event.touches[0].clientY, pending: 0, direction: 0,
-    cell: Math.max(1, screen.getBoundingClientRect().height / terminal.rows),
+    y: event.touches[0].clientY, lastX: event.touches[0].clientX, lastY: event.touches[0].clientY, pending: 0, direction: 0,
+    axis: '', cell: Math.max(1, screen.getBoundingClientRect().height / terminal.rows),
     remote: hasRemoteMouse(), firstWheel: true, wheelCredits: 0,
     started: performance.now(), moved: false, token: connectionToken,
     link:fileLinks.hit(event.touches[0].clientX,event.touches[0].clientY)} : null;
@@ -261,8 +312,18 @@ container.addEventListener('touchstart', event => {
 container.addEventListener('touchmove', event => {
   if (gesture && event.touches.length === 1 && gesture.token === connectionToken) {
     const current = event.touches[0];
-    if (Math.hypot(current.clientX - gesture.x, current.clientY - gesture.y) > 8) gesture.moved = true;
-    if (gesture.moved) {
+    if (Math.hypot(current.clientX - gesture.x, current.clientY - gesture.y) > 8) {
+      gesture.moved = true;
+      if (!gesture.axis) {
+        gesture.axis = (fixedCols > 0 && Math.abs(current.clientX - gesture.x) > Math.abs(current.clientY - gesture.y) * 1.2) ? 'x' : 'y';
+      }
+    }
+    if (gesture.moved && gesture.axis === 'x') {
+      const dx = gesture.lastX - current.clientX;
+      gesture.lastX = current.clientX;
+      panX += dx;
+      updateVisibleArea();
+    } else if (gesture.moved) {
       const delta = gesture.lastY - current.clientY;
       gesture.lastY = current.clientY;
       if (delta) {

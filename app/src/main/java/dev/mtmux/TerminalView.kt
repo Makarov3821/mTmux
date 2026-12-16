@@ -47,6 +47,7 @@ class TerminalView(
     private val onSelectWideTable: (String, TerminalRowSelection?) -> Unit = { _, _ -> }
 ) : WebView(context) {
     private val acknowledgements = ConcurrentHashMap<String, CountDownLatch>()
+    private val parseCallbacks = ConcurrentHashMap<String, () -> Unit>()
     private val sequence = AtomicLong()
     @Volatile private var disposed = false
     @Volatile private var failed = false
@@ -114,6 +115,7 @@ class TerminalView(
         activeToken = ""
         main.removeCallbacks(startupTimeout)
         acknowledgements.values.forEach { it.countDown() }
+        parseCallbacks.clear()
         pendingScripts.clear()
         onFailure(this, uiText(message))
     }
@@ -129,9 +131,11 @@ class TerminalView(
 
     fun connection(token: String, wideTablesAvailable: Boolean = false) {
         activeToken = token
+        if (token.isEmpty()) parseCallbacks.clear()
         js("setConnection(${JSONObject.quote(token)},$wideTablesAvailable)")
     }
     fun resetScreen() = js("resetTerminal()")
+    fun fixedGeometry(cols: Int, rows: Int) = js("if(typeof setFixedGeometry==='function') setFixedGeometry($cols,$rows)")
     fun paste(text: String, token: String) = js("pasteDraft(${JSONObject.quote(text)},${JSONObject.quote(token)})")
     fun sendDraft(text: String, token: String, id: String, enter: Boolean) =
         js("sendDraft(${JSONObject.quote(text)},${JSONObject.quote(token)},${JSONObject.quote(id)},$enter)")
@@ -174,6 +178,27 @@ class TerminalView(
         else failPage(R.string.web_init_incomplete)
     }
 
+    /** Non-blocking render for Orca streams: invokes [onParsed] only after xterm.js parses this chunk. */
+    fun renderAsync(bytes: ByteArray, token: String, snapshot: Boolean = false, onParsed: (() -> Unit)? = null) {
+        if (!usable() || activeToken != token) return
+        val id = sequence.incrementAndGet().toString()
+        parseCallbacks[id] = {
+            if (usable() && activeToken == token) {
+                onRendered(bytes.size)
+                onParsed?.invoke()
+            }
+        }
+        val encoded = Base64.getEncoder().encodeToString(bytes)
+        val fn = if (snapshot) "receiveSnapshot" else "receive"
+        main.post {
+            if (usable() && activeToken == token) {
+                js("$fn(${JSONObject.quote(encoded)},${JSONObject.quote(id)},${JSONObject.quote(token)})")
+            } else {
+                parseCallbacks.remove(id)
+            }
+        }
+    }
+
     /** One SSH chunk is outstanding at a time; xterm acknowledges after parsing it. */
     fun render(bytes: ByteArray, token: String) {
         if (!usable()) throw dev.mtmux.core.MtmuxException(dev.mtmux.core.ErrorCode.TERMINAL_CLOSED)
@@ -209,6 +234,7 @@ class TerminalView(
         main.removeCallbacks(startupTimeout)
         acknowledgements.values.forEach { it.countDown() }
         acknowledgements.clear()
+        parseCallbacks.clear()
         pendingScripts.clear()
         removeJavascriptInterface("NativeTerminal")
         destroy()
@@ -269,7 +295,10 @@ class TerminalView(
         @JavascriptInterface fun draftInput(token: String, id: String, data: String) { post { onDraftInput(token, id, data) } }
         @JavascriptInterface fun pasteFinished(token: String) { post { onPasteFinished(token) } }
         @JavascriptInterface fun notice(code: String) { post { onNotice(webNotice(code)) } }
-        @JavascriptInterface fun ack(id: String) { acknowledgements[id]?.countDown() }
+        @JavascriptInterface fun ack(id: String) {
+            acknowledgements[id]?.countDown()
+            parseCallbacks.remove(id)?.let { cb -> post { cb() } }
+        }
         @JavascriptInterface fun copy(text: String) {
             if (text.isNotEmpty()) post {
                 (context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager)
