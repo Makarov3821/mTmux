@@ -15,7 +15,10 @@ def main():
     parser.add_argument("port", type=int)
     parser.add_argument("--chat-codex", type=Path, help="Codex binary for a private loopback model fixture")
     parser.add_argument("--chat-opencode", type=Path, help="Also exercise OpenCode with the local model")
+    parser.add_argument("--changes", action="store_true", help="Seed a disposable Git worktree for Chat review tests")
     args = parser.parse_args()
+    if args.changes and not args.chat_codex:
+        parser.error("--changes requires --chat-codex")
     if args.chat_opencode and not args.chat_codex:
         parser.error("--chat-opencode requires --chat-codex")
     home = args.profile.resolve()
@@ -27,6 +30,21 @@ def main():
     cli = data / "cli/bin/orca-ide"
     env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin",
                ORCA_USER_DATA=str(data), ORCA_USER_DATA_PATH=str(data))
+    if args.changes:
+        def git(*command):
+            subprocess.run(["git", *command], cwd=work, check=True, env=env, stdout=subprocess.DEVNULL)
+        git("init", "-b", "main")
+        (work / "sample.txt").write_text("one\noriginal\n")
+        (work / "gone.txt").write_text("deleted\n")
+        (work / "binary.bin").write_bytes(b"\0old")
+        git("add", ".")
+        git("-c", "user.email=fixture@example.invalid", "-c", "user.name=Fixture", "commit", "-m", "baseline")
+        (work / "sample.txt").write_text("one\nindex\n")
+        git("add", "sample.txt")
+        (work / "sample.txt").write_text("one\nworking\n")
+        (work / "gone.txt").unlink()
+        (work / "binary.bin").write_bytes(b"\0new")
+        (work / "新 文件.md").write_text("# local preview\n")
     if args.chat_codex:
         import orca_chat_fixture
         model = orca_chat_fixture.install(home, env, args.chat_codex, args.chat_opencode)
@@ -57,6 +75,7 @@ def main():
                           offlineSince=time.time())
             if args.chat_codex:
                 record["chatFixture"] = "loopback-codex"
+                record["changes"] = args.changes
                 record["openCode"] = args.chat_opencode is not None
             (home / "fixture.json").write_text(json.dumps(record))
             print("ready", record["version"], args.port, flush=True)

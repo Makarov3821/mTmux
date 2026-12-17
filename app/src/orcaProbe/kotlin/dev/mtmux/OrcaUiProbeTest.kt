@@ -34,6 +34,25 @@ class OrcaUiProbeTest {
         }
     }
 
+    private val changes get() = InstrumentationRegistry.getArguments().getString("orcaChanges") == "true"
+
+    private fun verifyReview() {
+        waitFor(hasTestTag("orca-review"))
+        compose.onNodeWithTag("orca-review").performClick()
+        for ((area, before, after) in listOf(Triple("STAGED", "original", "index"), Triple("UNSTAGED", "index", "working"))) {
+            val row = hasTestTag("review-$area") and hasText("sample.txt")
+            waitFor(row)
+            compose.onNode(row).performScrollTo().performClick()
+            waitFor(hasText(before))
+            compose.onNodeWithText(after).assertExists()
+            compose.onNodeWithTag("review-preview").performClick()
+            compose.onNodeWithText(after).assertExists()
+            compose.onNodeWithText(before).assertDoesNotExist()
+            compose.onNodeWithTag("review-back").performClick()
+        }
+        compose.onNodeWithTag("review-back").performClick()
+    }
+
     private fun verifyChat(store: ServerProfiles, id: String, agent: String, session: String) {
         val tag = "orca-$id-$session"
         waitFor(hasTestTag(tag))
@@ -41,6 +60,7 @@ class OrcaUiProbeTest {
         compose.waitUntil(30_000) {
             store.recent().firstOrNull()?.let { it.isChat && it.orcaHandle == session && it.orcaAgent == agent } == true
         }
+        if (changes) verifyReview()
         val draft = compose.onNodeWithTag("chat-draft")
         assertEquals("", draft.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text)
         draft.performTextInput("P3_WAIT")
@@ -79,6 +99,14 @@ class OrcaUiProbeTest {
             respond(null)
         }
         send("P3_APPROVAL")
+        if (changes) {
+            waitFor(hasTestTag("chat-request-0") and isEnabled())
+            compose.onNodeWithTag("chat-back").performClick()
+            waitFor(hasTestTag("orca-approval-$session"))
+            compose.onNodeWithTag("orca-approval-$session").performScrollTo().performClick()
+            waitFor(hasTestTag("chat-request-0") and isEnabled())
+            assertEquals(session, store.recent().first().orcaHandle)
+        }
         respond(if (agent == "codex") "accept" else "once")
         send("P3_WAIT")
         waitFor(hasTestTag("chat-stop") and isEnabled())
@@ -97,6 +125,28 @@ class OrcaUiProbeTest {
         compose.onNodeWithTag("chat-draft").assertTextContains("draft-$agent")
         compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_UI_$agent"))
         compose.onNodeWithTag("chat-back").performClick()
+        if (changes) {
+            waitFor(hasTestTag("orca-completed-$session"))
+            compose.onNodeWithTag("orca-approval-$session").assertDoesNotExist()
+            if (agent == "codex") {
+                compose.onNodeWithTag("orca-completed-$session").performScrollTo().performClick()
+            } else {
+                val manager = compose.activity.getSystemService(android.app.NotificationManager::class.java)
+                compose.waitUntil(10000) { manager.activeNotifications.any { it.notification.channelId == "orca-activity" } }
+                val notification = manager.activeNotifications.single {
+                    it.notification.channelId == "orca-activity" &&
+                        it.notification.extras.getCharSequence(android.app.Notification.EXTRA_TITLE) ==
+                        compose.activity.getString(R.string.orca4_done)
+                }.notification
+                assertEquals(android.app.Notification.VISIBILITY_SECRET, notification.visibility)
+                notification.contentIntent.send()
+            }
+            waitFor(hasTestTag("chat-send") and isEnabled())
+            compose.onNodeWithTag("chat-draft").assertTextContains("draft-$agent")
+            compose.onNodeWithTag("chat-back").performClick()
+            waitFor(hasTestTag("orca-recent-chat"))
+            compose.onNodeWithTag("orca-completed-$session").assertDoesNotExist()
+        }
     }
 
     @Test fun pairViewTakeInputFitAndResume() {
@@ -138,7 +188,37 @@ class OrcaUiProbeTest {
                 InstrumentationRegistry.getArguments().getString("chat$agent")?.let { agent to it }
             }
             if (chats.isNotEmpty()) {
-                for ((agent, session) in chats) verifyChat(store, id, agent, session)
+                if (changes) {
+                    waitFor(hasTestTag("orca-alert-switch"))
+                    compose.onNodeWithTag("orca-alert-switch").performScrollTo().performClick()
+                    compose.onNodeWithTag("orca-alert-switch").assertIsOn()
+                }
+                for ((agent, session) in chats) {
+                    if (changes && android.os.Build.VERSION.SDK_INT >= 33) {
+                        val permission = android.Manifest.permission.POST_NOTIFICATIONS
+                        if (agent == "codex") assertEquals(android.content.pm.PackageManager.PERMISSION_DENIED,
+                            compose.activity.checkSelfPermission(permission))
+                        else InstrumentationRegistry.getInstrumentation().uiAutomation
+                            .grantRuntimePermission(compose.activity.packageName, permission)
+                    }
+                    verifyChat(store, id, agent, session)
+                }
+                if (changes) {
+                    val handle = arg("orcaTERMINAL")
+                    val row = "orca-$id-$handle"
+                    waitFor(hasTestTag(row))
+                    compose.onNodeWithTag(row).performScrollTo().performClick()
+                    compose.waitUntil(30_000) {
+                        store.recent().firstOrNull()?.let { it.orcaHandle == handle && it.orcaIncarnationId.isNotBlank() } == true
+                    }
+                    compose.onNodeWithTag("terminal-tools").performClick()
+                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    verifyReview()
+                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    compose.waitForIdle()
+                    compose.onNodeWithTag("terminal-home").performClick()
+                }
             } else {
                 val row = "orca-$id-${arg("orcaTERMINAL")}"
                 waitFor(hasTestTag(row))

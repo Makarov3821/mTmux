@@ -312,18 +312,60 @@ class Phase3ChatTest {
     }
 
     private fun verifyAppChat(client: MobileClient, login: Login, pins: PinStore, port: Int, runtime: String,
-                              device: MobileDevice, other: MobileDevice, agent: String, id: String) {
+                              device: MobileDevice, other: MobileDevice, agent: String, id: String, work: File?) {
+        val changes = work != null
         val snapshot = client.connected(device, OrcaChat.readCapabilities) {
             OrcaInventory.fetch(it, "profile", device.server, runtime).snapshot
         }
         val ref = snapshot.items.single { it.ref.stableId == id }.ref
         assertEquals(agent, ref.agent)
         val target = ChatTarget(checkNotNull(ref.workspaceId), agent, id)
+        val feed = OrcaActivityFeed(client, device, "profile", runtime)
+        fun activity() = feed.read(setOf(id)).single()
+        if (changes) {
+            val review = OrcaReview(client, device, ref) { true }
+            val list = review.changes()
+            fun file(path: String, area: ChangeArea = ChangeArea.UNSTAGED) =
+                list.files.single { it.area == area && it.path == path }
+            val sample = file("sample.txt")
+            fun edits(entry: ChangedFile) = review.diff(list, entry).lines.filter { it.kind != LineKind.CONTEXT }.map { it.text }
+            assertEquals(listOf("original", "index"), edits(file("sample.txt", ChangeArea.STAGED)))
+            assertEquals(listOf("index", "working"), edits(sample))
+            assertTrue("deleted" in edits(file("gone.txt")))
+            assertTrue(review.diff(list, file("binary.bin")).binary)
+            assertTrue("# local preview" in edits(file("新 文件.md", ChangeArea.UNTRACKED)))
+            assertFailsWith<ChangesExpired> { review.diff(list.copy(head = "stale"), sample) }
+            client.connected(device, caps) { rpc ->
+                val preview = rpc.call("files.readPreview", buildJsonObject {
+                    put("worktree", target.workspace)
+                    put("relativePath", sample.path)
+                }).jsonObject
+                assertEquals("one\nworking\n", preview.text("content"))
+            }
+            // A second writer changes the worktree between listing and opening the diff.
+            val scratch = File.createTempFile("review-", ".txt", checkNotNull(work))
+            try {
+                scratch.writeText("v1\n")
+                val first = review.changes()
+                val entry = first.files.single { it.path == scratch.name }
+                scratch.writeText("v2\n".repeat(3000))
+                assertFailsWith<ChangesExpired> { review.diff(first, entry) }
+                scratch.writeText("x".repeat(540000))
+                val large = review.changes()
+                assertTrue(review.diff(large, large.files.single { it.path == scratch.name }).limited)
+            } finally {
+                scratch.delete()
+            }
+            assertFailsWith<ChatTargetLost> {
+                OrcaReview(client, device, ref.copy(stableId = "deleted_session")) { true }.changes()
+            }
+            println("4A $agent staged, unstaged, deleted, binary, Unicode, concurrent edit, large and preview passed")
+        }
         // Re-enter from a deliberately tiny previous window to exercise production paging.
         val tail = client.connected(device, caps) { it.page(id, limit = 1) }
         val previous = java.util.concurrent.atomic.AtomicReference(ChatJournal(id).apply { replace(tail) }.current!!)
         assertTrue(previous.get().hasOlder)
-        fun open(test: (OrcaChat) -> Unit) {
+        fun open(test: (OrcaChat, SshClient) -> Unit) {
             SshClient(pins).use { ssh ->
                 ssh.connect(login)
                 val chat = OrcaChat(MobileClient(ssh, port, runtime), device, target, previous.get())
@@ -342,7 +384,7 @@ class Phase3ChatTest {
                 try {
                     ready.get(12, TimeUnit.SECONDS)
                     assertTrue(chat.writable)
-                    test(chat)
+                    test(chat, ssh)
                     if (watcher.isDone) watcher.get()
                 } finally {
                     ssh.cancel()
@@ -351,11 +393,23 @@ class Phase3ChatTest {
                 }
             }
         }
-        open { chat ->
+        open { chat, sshForFeed ->
             chat.loadOlder()
             assertEquals(1, previous.get().items.count { it.content == "P3_HELLO" })
             val operation = OrcaChat.operationId()
+            val event = CompletableFuture<Unit>()
+            val feedReady = CompletableFuture<Unit>()
+            if (changes) CompletableFuture.runAsync {
+                runCatching {
+                    OrcaActivityFeed(MobileClient(sshForFeed, port, runtime), device, "profile", runtime).watch {
+                        if (it == id) event.complete(Unit)
+                        feedReady.complete(Unit)
+                    }
+                }.onFailure { feedReady.completeExceptionally(it) }
+            }
+            if (changes) feedReady.get(10, TimeUnit.SECONDS)
             chat.send("P3_WAIT", operation)
+            if (changes) event.get(10, TimeUnit.SECONDS)
             await("live cancellable turn") { previous.get().turnId != null }
             assertTrue(chat.recorded(operation))
             assertFailsWith<ChatRefused> { chat.stop("stale-turn") }
@@ -367,7 +421,7 @@ class Phase3ChatTest {
             peer.chat("send", peer.message(id, "P3_WHILE_AWAY")).accepted()
             peer.waitForReply(id, prior + 1)
         }
-        open { chat ->
+        open { chat, _ ->
             assertEquals(1, previous.get().items.count { it.content == "P3_WHILE_AWAY" })
             val count = previous.get().items.count { it.content == "P3_MODEL_OK" }
             chat.send("中文\nP3_RESUME", OrcaChat.operationId())
@@ -381,7 +435,7 @@ class Phase3ChatTest {
             await("same final history as independent reader") { previous.get().items == canonical }
         }
         println("3A $agent inventory, subscribe, send, stop, reconnect and continue passed")
-        open { chat ->
+        open { chat, _ ->
             assertTrue(chat.supportsRequests && chat.supportsQueue)
             val actions = if (agent == "codex") listOf("choice", "text", "remote", "deny", "allow")
                 else listOf("remote", "deny", "allow")
@@ -391,6 +445,7 @@ class Phase3ChatTest {
                 await("$agent $action request") { previous.get().requests.size == 1 }
                 val prompt = previous.get().requests.single()
                 assertEquals(!question, prompt.approval)
+                if (changes) assertEquals(if (question) emptyList() else listOf(prompt.id), activity().approvals)
                 val deny = if (agent == "codex") "cancel" else "reject"
                 val allow = if (agent == "codex") "accept" else "once"
                 if (!question) {
@@ -412,6 +467,11 @@ class Phase3ChatTest {
                     val history = previous.get()
                     history.canSend && history.items.any { it.id == prompt.id && it.request?.state == "resolved" }
                 }
+                if (changes) {
+                    val final = activity()
+                    assertTrue(final.approvals.isEmpty())
+                    if (action == "allow") assertNotNull(final.completed)
+                }
                 if (action == "allow") assertEquals("P3_FIXTURE", previous.get().toolFor(prompt)?.output)
             }
             val queued = OrcaChat.operationId()
@@ -425,6 +485,7 @@ class Phase3ChatTest {
             }
             assertEquals(Delivery.RECORDED, chat.delivery(queued))
         }
+        if (changes) println("4A $agent status event, approval, peer resolution and completion passed")
         println("3B $agent request, tool result, stale response and queue passed")
     }
 
@@ -523,7 +584,8 @@ class Phase3ChatTest {
                     }
                     lostReply(ssh, port, client, first, second, id)
                     verifyDelivery(client, first, second, id)
-                    verifyAppChat(client, login, pins, port, runtime, first, second, agent, id)
+                    verifyAppChat(client, login, pins, port, runtime, first, second, agent, id,
+                        File(root, "work").takeIf { config["changes"] == JsonPrimitive(true) })
                     File(root, "ui-$agent.id").writeText(id)
                 }
             } finally {

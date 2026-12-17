@@ -174,6 +174,8 @@ bind -n WheelDownPane {
                             tests = "dev.mtmux.OrcaProbeTest" + (",dev.mtmux.OrcaUiProbeTest" if options.orca_fixture else "")
                             if options.orca_chat:
                                 tests = "dev.mtmux.OrcaUiProbeTest"
+                                if fixture.get("changes"):
+                                    command.append("-Pandroid.testInstrumentationRunnerArguments.orcaChanges=true")
                                 for agent in (["codex", "opencode"] if fixture.get("openCode") else ["codex"]):
                                     session = (profile / f"ui-{agent}.id").read_text().strip()
                                     command.append(f"-Pandroid.testInstrumentationRunnerArguments.chat{agent}={session}")
