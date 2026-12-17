@@ -1,6 +1,6 @@
 # Orca Mobile 协议兼容矩阵（G0 实测）
 
-- 传输及原始探针记录于 2026-12-15。2026-12-17 依照 [Phase 3 实测](../testing/orca-phase3-validation.md)更新结构化会话结论。
+- 传输及原始探针记录于 2026-12-15。2026-12-17 依照 [Phase 3 实测](../testing/orca-phase3-validation.md)更新结构化会话结论，依照 [4A 实测](../testing/orca-phase4a.md)补充状态订阅和只读变更。
 - 客户端身份：`mobile` scope（Ed25519 设备密钥 + E2EE v2 + AES-256-GCM，经 SSH `direct-tcpip` 直连远端 `127.0.0.1`）
 - 实测独立无头服务端版本：
   - **Orca 1.4.300**（`4599350580d7208ee13806f40d7f7c573b025147`，`protocolVersion = 3`，服务端声明 `447` 项 capability，终端宿主 `daemon-v73`）
@@ -69,7 +69,8 @@
 | `files.readPreview` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree, relativePath }` |
 | `files.stat` | `ok` | `ok` | 是 / 是 / 是 | 返回 `size`、`isDirectory`、`mtime`、`mode`、`ctime` |
 | `files.readDocPreview` | 需附加预览上下文 | 需附加预览上下文 | 是 / 是 / 需完整入参 | 除 `worktree`/`relativePath`/`entryRelativePath` 外还校验路径上下文；G4 按完整契约接入 |
-| `git.status` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree }` |
+| `agentSession.subscribeStatus` | `ok` | `ok` | 是 / 是 / 是 | [4A 实测](../testing/orca-phase4a.md)。首包可为空，收到事件再核对历史和当前请求 |
+| `git.status` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree }`，同一路径可同时出现在暂存区和工作区 |
 | `git.diff` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree, filePath, staged }` |
 | `orchestration.workerDockRead` | 路由存在 | 路由存在 | 是 / 是 / 需字符串 `party` | 入参 `party` 为字符串地址（非对象）；仅只读 |
 | `orchestration.dispatch` | `forbidden` | `forbidden` | 否（mobile 不允许） / 否 / 否 | `Method 'orchestration.dispatch' is not available to mobile clients`。G4 协作范围收窄为只读 Worker 列表与审批回复 |

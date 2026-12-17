@@ -1,6 +1,6 @@
 # Orca 集成路线图与首版验收
 
-2026-12-17 · v0.6 · Android Standard / Voice · 独立 Orca Server
+2026-12-17 · v0.7 · Android Standard / Voice · 独立 Orca Server
 
 **首版目标**是让用户离开电脑后，能在手机上找到原任务，继续对话，处理审批，查看修改，再回到电脑继续工作。保留原生 tmux 和 Orca Terminal 两个入口。仅在终端里运行 Agent CLI 的会话走 PTY，不能计入 Native Chat 验收。
 
@@ -12,7 +12,7 @@
 | Phase 3 协议验证 · P1 | 确定每个版本、每类 Agent 可以从手机做哪些操作 | [两版 JVM 验证](../testing/orca-phase3-validation.md)支持开始 3A。仍需 Desktop 与 Android 跨端验证 |
 | Phase 3A · P1 | 从手机继续已有 Native Chat | [A1–A4 已接入](../testing/orca-phase3a.md)。支持 Codex 与 OpenCode，待补 Desktop 和真机跨端验收 |
 | Phase 3B · P1 | 回复问题、处理审批、确认消息去向 | [B1–B3 已接入，B4 仅在有明确绑定时显示](../testing/orca-phase3b.md)。真实绑定和跨端流程仍待验证，G3 未通过 |
-| Phase 4A · 提前交付的 P2 | 得知待审批和完成状态，回到原会话查看文件改动 | 只读 Git 可先验证。接入提醒依赖 3A 的状态和 3B 的请求标识 |
+| Phase 4A · 提前交付的 P2 | 得知待审批和完成状态，回到原会话查看文件改动 | [R1–R3 已接入](../testing/orca-phase4a.md)。两版隔离服务已验证，真实 Desktop 对照、真机通知与跨端故障验收待补 |
 | 首版发布 | 从 Desktop 到手机再回到 Desktop 完成一次真实任务 | G0–G2、G3、4A 和发布回归全部通过 |
 | Phase 3C → 4B | 从手机发起新任务，管理项目、协作与写操作 | 单独验收新建与高级能力，再做 G4 全量验收，不阻塞首版 |
 
