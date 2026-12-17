@@ -331,9 +331,17 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
         }
 
         // This RPC owns a dedicated channel. Closing it unsubscribes without ending the chat.
-        internal fun followChat(sessionId: String, consume: (JsonObject) -> Unit) {
-            val method = "agentSession.subscribe"
-            val id = send(method, buildJsonObject { put("sessionId", sessionId) })
+        internal fun followChat(sessionId: String, consume: (JsonObject) -> Unit) =
+            follow("agentSession.subscribe", buildJsonObject { put("sessionId", sessionId) }) { event ->
+                check(event["sessionId"] == JsonPrimitive(sessionId))
+                consume(event)
+            }
+
+        internal fun followStatus(consume: (JsonObject) -> Unit) =
+            follow("agentSession.subscribeStatus", JsonObject(emptyMap()), consume)
+
+        private fun follow(method: String, params: JsonObject, consume: (JsonObject) -> Unit) {
+            val id = send(method, params)
             var first = true
             val until = deadline()
             while (true) {
@@ -342,7 +350,6 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
                 val reply = json(frame.bytes.decodeToString(throwOnInvalidSequence = true))
                 if (reply["_keepalive"] == JsonPrimitive(true)) continue
                 val event = rpcResult(runtimeId, reply, id, method).jsonObject
-                check(event["sessionId"] == JsonPrimitive(sessionId))
                 if (first) check(event["type"] == JsonPrimitive("snapshot"))
                 first = false
                 consume(event)

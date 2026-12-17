@@ -70,6 +70,14 @@ internal fun request(item: JsonObject): ChatRequest? {
             (resolution?.get("answers") as? JsonArray)?.firstOrNull()?.jsonObject?.text("other"), item.turnKey())
 }
 
+internal fun MobileClient.Rpc.currentRequests(id: String) = readRequests(id) { version, cursor ->
+    call("agentSession.currentRequests", buildJsonObject {
+        put("sessionId", id)
+        put("version", version)
+        put("cursor", cursor)
+    }).jsonObject
+}
+
 // Cursors are UTF-16 offsets within one JSON document. A new version invalidates all prior chunks.
 internal fun readRequests(session: String, fetch: (String, Int) -> JsonObject): List<ChatRequest> {
     var version = UUID.randomUUID().toString()

@@ -131,14 +131,6 @@ class OrcaChat(
         }
     }
 
-    private fun MobileClient.Rpc.requests() = readRequests(id) { version, cursor ->
-        call("agentSession.currentRequests", buildJsonObject {
-            put("sessionId", id)
-            put("version", version)
-            put("cursor", cursor)
-        }).jsonObject
-    }
-
     fun watch(onHistory: (ChatHistory) -> Unit) {
         publish = onHistory
         try {
@@ -177,7 +169,7 @@ class OrcaChat(
                                 snapshot.requests.isEmpty() || snapshot.requests.any { prompt ->
                                     snapshot.items.any { it.id == prompt.id && it.revision != prompt.revision }
                                 })) {
-                            journal.reconcileRequests(client.connected(device, capabilities) { it.requests() })
+                            journal.reconcileRequests(client.connected(device, capabilities) { it.currentRequests(id) })
                         }
                         if (!current()) throw ChatTargetLost()
                         online = true
@@ -189,6 +181,11 @@ class OrcaChat(
             online = false
             publish = null
         }
+    }
+
+    fun review(origin: SessionRef): OrcaReview {
+        require(origin.stableId == id && origin.workspaceId == target.workspace && origin.agent == target.agent)
+        return OrcaReview(client, device, origin) { online && current() }
     }
 
     fun linkedTerminal(origin: SessionRef): InventoryItem? {
@@ -265,7 +262,7 @@ class OrcaChat(
             if (prompt != null) {
                 if (!supportsRequests || prompt !in seen.requests || prompt.id !in fresh.prompts ||
                     seen.toolFor(prompt) != fresh.toolFor(prompt) ||
-                    rpc.requests().singleOrNull { it.id == prompt.id } != prompt) throw ChatRequestExpired()
+                    rpc.currentRequests(id).singleOrNull { it.id == prompt.id } != prompt) throw ChatRequestExpired()
             } else if (method == "cancel") {
                 if (fresh.turnId != fields.text("turnId") || fresh.turnId != seen.turnId) throw ChatRefused()
             } else if (fields.text("delivery") == "queue-if-active") {
