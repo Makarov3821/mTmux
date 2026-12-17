@@ -12,6 +12,9 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+// A shared, reentrant monitor orders authorization and cache changes across Activity/Compose instances.
+internal object OrcaStorageLock
+
 /** Encrypts Orca device keys using an independent Keystore key and Orca-specific AAD. */
 internal interface OrcaSecretBox {
     fun encrypt(aad: ByteArray, plaintext: ByteArray): String
@@ -102,7 +105,7 @@ class OrcaAuthStore internal constructor(
         KeystoreOrcaSecretBox()
     )
 
-    private val lock = Any()
+    private val lock = OrcaStorageLock
 
     fun generation(profileId: String): Long = synchronized(lock) {
         preferences.getLong("gen:$profileId", 0L)
@@ -173,8 +176,9 @@ class OrcaAuthStore internal constructor(
         rec
     }
 
-    fun loadDevice(profileId: String): MobileDevice? = synchronized(lock) {
+    fun loadDevice(profileId: String, expectedGeneration: Long? = null): MobileDevice? = synchronized(lock) {
         val rec = record(profileId) ?: return null
+        if (rec.revoked || !rec.latchedV2 || (expectedGeneration != null && rec.authGeneration != expectedGeneration)) return null
         val encoded = preferences.getString("secret:$profileId", null) ?: return null
         val bytes = box.decrypt(orcaAuthAad(profileId, rec.publicKeyB64, rec.deviceId), encoded)
         try {
@@ -184,34 +188,40 @@ class OrcaAuthStore internal constructor(
         }
     }
 
-    fun updateVerifiedRoute(profileId: String, newRouteRevision: String, newPort: Int? = null): OrcaAuthRecord? =
-        synchronized(lock) {
-            val rec = record(profileId) ?: return null
-            val updated = rec.copy(
-                verifiedRouteRevision = newRouteRevision,
-                port = newPort ?: rec.port,
-                revoked = false
-            )
-            check(preferences.edit().putString("meta:$profileId", encodeRecord(updated)).commit()) {
-                "orca route update failed"
-            }
-            updated
-        }
-
-    fun markRevoked(profileId: String): Long = synchronized(lock) {
-        val nextGen = preferences.getLong("gen:$profileId", 0L) + 1L
-        val rec = record(profileId)
-        val editor = preferences.edit().putLong("gen:$profileId", nextGen)
-        if (rec != null) {
-            editor.putString("meta:$profileId", encodeRecord(rec.copy(revoked = true, authGeneration = nextGen)))
-        }
-        check(editor.commit()) { "orca revoke mark failed" }
-        nextGen
+    /** Bind only the exact key that just authenticated on the new SSH route. */
+    fun confirmRoute(expected: OrcaAuthRecord, port: Int, revision: String): OrcaAuthRecord = synchronized(lock) {
+        require(port in 1..65535 && revision.isNotBlank())
+        val id = expected.profileId
+        check(!expected.revoked && record(id) == expected)
+        val confirmed = expected.copy(port = port, verifiedRouteRevision = revision,
+            authGeneration = expected.authGeneration + 1)
+        check(preferences.edit().putLong("gen:$id", confirmed.authGeneration)
+            .putString("meta:$id", encodeRecord(confirmed)).commit())
+        confirmed
     }
 
+    fun markRevoked(profileId: String, expectedGeneration: Long, cache: OrcaInventoryCache): Boolean =
+        synchronized(lock) {
+            val rec = record(profileId) ?: return false
+            if (rec.authGeneration != expectedGeneration || rec.revoked) return false
+            val next = expectedGeneration + 1
+            check(preferences.edit()
+                .putLong("gen:$profileId", next)
+                .putString("meta:$profileId", encodeRecord(rec.copy(revoked = true, authGeneration = next)))
+                .remove("secret:$profileId").commit())
+            cache.clear(profileId)
+            true
+        }
+
     /** Immediately invalidates local authGeneration, deletes encrypted key, and purges cache. */
-    fun clearLocal(profileId: String, cache: OrcaInventoryCache? = null): Long = synchronized(lock) {
-        val nextGen = preferences.getLong("gen:$profileId", 0L) + 1L
+    fun clearLocal(
+        profileId: String,
+        cache: OrcaInventoryCache? = null,
+        expectedGeneration: Long? = null
+    ): Long = synchronized(lock) {
+        val current = generation(profileId)
+        check(expectedGeneration == null || expectedGeneration == current)
+        val nextGen = current + 1L
         check(
             preferences.edit()
                 .putLong("gen:$profileId", nextGen)

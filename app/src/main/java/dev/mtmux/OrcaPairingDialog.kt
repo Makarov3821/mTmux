@@ -39,7 +39,7 @@ internal fun OrcaPairingDialog(
     val scope = rememberCoroutineScope()
 
     var record by remember(profile.id) { mutableStateOf(authStore.record(profile.id)) }
-    val routeRev = remember(profile) { store.sshRouteRevision(profile) }
+    val routeRev = remember(profile) { store.orcaTargetRevision(profile) }
     val conflicts = remember(profile.id, record) { authStore.conflictingProfiles(profile.id) }
 
     var busy by remember { mutableStateOf(false) }
@@ -72,7 +72,7 @@ internal fun OrcaPairingDialog(
             return result
         } finally {
             activeClient = null
-            withContext(Dispatchers.IO) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 if (ok && client.isReusable() && store.connectionRevision(profile) == key) {
                     warmConnections.put(key, client)
                 } else {
@@ -82,10 +82,65 @@ internal fun OrcaPairingDialog(
         }
     }
 
+    fun register(ssh: SshClient, port: Int, runtime: String, version: String, offer: MobileOffer): OrcaAuthRecord {
+        val client = MobileClient(ssh, port, runtime)
+        val device = client.register(offer)
+        val saved = try {
+            authStore.save(profile.id, runtime, port, version, device, "")
+        } catch (err: Exception) {
+            // Roll back only the just-registered fixture/device, never an unrelated pairing.
+            runCatching { OrcaDiscovery.revokeDevice(ssh, profile.orcaCliPath, profile.orcaDataDir, device.id, runtime) }
+            throw err
+        }
+        orcaCache.clear(profile.id)
+        store.forgetOrca(profile.id)
+        val stored = checkNotNull(authStore.loadDevice(profile.id, saved.authGeneration))
+        client.connected(stored) { it.call("status.get") }
+        return authStore.confirmRoute(saved, port, routeRev)
+    }
+
+    fun verifyRoute(current: OrcaAuthRecord) {
+        if (busy) return
+        busy = true
+        statusText = null
+        scope.launch(Dispatchers.Main.immediate) {
+            runCatching {
+                withSsh { ssh ->
+                    val port = profile.orcaPort.takeIf { it in 1..65535 } ?: run {
+                        val found = OrcaDiscovery.discover(ssh, profile.orcaCliPath, profile.orcaDataDir)
+                        check(found.runtimeId == current.runtimeId)
+                        checkNotNull(found.port)
+                    }
+                    val device = checkNotNull(authStore.loadDevice(profile.id, current.authGeneration))
+                    MobileClient(ssh, port, current.runtimeId).connected(device) { it.call("status.get") }
+                    val confirmed = authStore.confirmRoute(current, port, routeRev)
+                    orcaCache.clear(profile.id)
+                    store.forgetOrca(profile.id)
+                    confirmed
+                }
+            }.onSuccess {
+                record = it
+                statusText = uiText(R.string.orca_auth_paired_ok)
+                statusError = false
+                onChanged()
+            }.onFailure {
+                if (it is HostKeyRejected) {
+                    onDismiss()
+                    onTrustRequired(it.challenge)
+                } else {
+                    record = authStore.record(profile.id)
+                    statusError = true
+                    statusText = errorText(it)
+                }
+            }
+            busy = false
+        }
+    }
+
     fun runPairAuto() {
         if (busy) return
         busy = true; statusText = null; statusError = false
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             runCatching {
                 withSsh { ssh ->
                     val discovered = OrcaDiscovery.discover(
@@ -102,17 +157,10 @@ internal fun OrcaPairingDialog(
                         ssh = ssh,
                         cliPath = profile.orcaCliPath,
                         dataDir = profile.orcaDataDir,
-                        expectedPort = port
+                        expectedPort = port,
+                        expectedRuntime = discovered.runtimeId
                     )
-                    val device = MobileClient(ssh, port, discovered.runtimeId).register(offer)
-                    authStore.save(
-                        profileId = profile.id,
-                        runtimeId = discovered.runtimeId,
-                        port = port,
-                        appVersion = discovered.appVersion,
-                        device = device,
-                        routeRevision = store.sshRouteRevision(profile)
-                    )
+                    register(ssh, port, discovered.runtimeId, discovered.appVersion, offer)
                 }
             }.onSuccess { saved ->
                 record = saved
@@ -120,6 +168,7 @@ internal fun OrcaPairingDialog(
                 statusError = false
                 onChanged()
             }.onFailure { err ->
+                record = authStore.record(profile.id)
                 if (err is HostKeyRejected) {
                     onDismiss()
                     onTrustRequired(err.challenge)
@@ -140,28 +189,14 @@ internal fun OrcaPairingDialog(
         if (busy || offerUrl.isBlank()) return
         busy = true; statusText = null; statusError = false
         val pasted = offerUrl.trim()
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             runCatching {
                 val offer = MobileOffer.fromPairingUrl(pasted)
                 withSsh { ssh ->
-                    val discovered = runCatching {
-                        OrcaDiscovery.discover(ssh, profile.orcaCliPath, profile.orcaDataDir, profile.orcaPort)
-                    }.getOrNull()
                     val port = profile.orcaPort.takeIf { it in 1..65535 }
-                        ?: discovered?.port
-                        ?: offer.suggestedPort
-                        ?: OrcaDiscovery.DEFAULT_PORT
-                    val runtimeId = discovered?.runtimeId
-                        ?: error("Unable to discover Orca runtimeId; verify CLI or status")
-                    val device = MobileClient(ssh, port, runtimeId).register(offer)
-                    authStore.save(
-                        profileId = profile.id,
-                        runtimeId = runtimeId,
-                        port = port,
-                        appVersion = discovered.appVersion,
-                        device = device,
-                        routeRevision = store.sshRouteRevision(profile)
-                    )
+                        ?: checkNotNull(OrcaDiscovery.discover(ssh, profile.orcaCliPath, profile.orcaDataDir).port)
+                    val (runtime, version) = MobileClient.inspectInvitation(ssh, port, offer)
+                    register(ssh, port, runtime, version, offer)
                 }
             }.onSuccess { saved ->
                 record = saved
@@ -171,6 +206,7 @@ internal fun OrcaPairingDialog(
                 statusError = false
                 onChanged()
             }.onFailure { err ->
+                record = authStore.record(profile.id)
                 if (err is HostKeyRejected) {
                     onDismiss()
                     onTrustRequired(err.challenge)
@@ -186,7 +222,7 @@ internal fun OrcaPairingDialog(
     fun runDiagnostics() {
         if (busy) return
         busy = true; statusText = uiText(R.string.orca_diag_running); statusError = false
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             runCatching {
                 withSsh { ssh ->
                     OrcaDiscovery.diagnose(ssh, profile.orcaCliPath, profile.orcaDataDir, profile.orcaPort)
@@ -195,6 +231,7 @@ internal fun OrcaPairingDialog(
                 report = diag
                 statusText = null
             }.onFailure { err ->
+                record = authStore.record(profile.id)
                 if (err is HostKeyRejected) {
                     onDismiss()
                     onTrustRequired(err.challenge)
@@ -207,16 +244,28 @@ internal fun OrcaPairingDialog(
         }
     }
 
+    suspend fun clearAuthorization(expected: OrcaAuthRecord) {
+        withContext(Dispatchers.IO) {
+            authStore.clearLocal(profile.id, orcaCache, expected.authGeneration)
+            store.forgetOrca(profile.id)
+        }
+        record = null
+        onChanged()
+    }
+
     fun runRevokeOnServer() {
         val current = record ?: return
         if (busy) return
         busy = true; confirmRevoke = false; statusText = null; statusError = false
-        scope.launch {
+        scope.launch(Dispatchers.Main.immediate) {
             val outcome = runCatching {
                 withSsh { ssh ->
-                    OrcaDiscovery.revokeDevice(ssh, profile.orcaCliPath, profile.orcaDataDir, current.deviceId)
+                    check(current.verifiedRouteRevision == routeRev)
+                    OrcaDiscovery.revokeDevice(ssh, profile.orcaCliPath, profile.orcaDataDir,
+                        current.deviceId, current.runtimeId)
                 }
             }.getOrElse { err ->
+                record = authStore.record(profile.id)
                 if (err is HostKeyRejected) {
                     onDismiss()
                     onTrustRequired(err.challenge)
@@ -225,15 +274,17 @@ internal fun OrcaPairingDialog(
                 }
                 OrcaRevokeOutcome.FAILED
             }
-            authStore.clearLocal(profile.id, orcaCache)
-            record = null
-            statusError = outcome != OrcaRevokeOutcome.REVOKED && outcome != OrcaRevokeOutcome.NOT_FOUND
-            statusText = if (!statusError) {
-                uiText(R.string.orca_auth_revoked_both)
+            statusError = outcome != OrcaRevokeOutcome.REVOKED
+            if (statusError) {
+                statusText = uiText(R.string.orca_revoke_unconfirmed)
             } else {
-                uiText(R.string.orca_auth_revoked_local_only, outcome.name.lowercase())
+                runCatching { clearAuthorization(current) }
+                    .onSuccess { statusText = uiText(R.string.orca_auth_revoked_both) }
+                    .onFailure {
+                        statusError = true
+                        statusText = errorText(it)
+                    }
             }
-            onChanged()
             busy = false
         }
     }
@@ -244,7 +295,7 @@ internal fun OrcaPairingDialog(
         title = "${stringResource(R.string.orca_auth_title)} · ${privacy.label(profile, privacyDisplay)}",
         icon = UiSymbol.SERVER,
         tone = Tone.ACCENT,
-        dismiss = DialogAction(stringResource(R.string.common_close), onDismiss)
+        dismiss = DialogAction(stringResource(R.string.common_close), onDismiss, enabled = !busy)
     ) {
         Column(
             Modifier
@@ -257,8 +308,12 @@ internal fun OrcaPairingDialog(
             if (rec != null) {
                 val summary = "${rec.appVersion.ifEmpty { "v?" }} · ${privacy.maskEndpoint(rec.port, privacyDisplay)} · ${rec.deviceId.take(8)}"
                 NoticeStrip(stringResource(R.string.orca_auth_paired, summary), Tone.ACCENT, UiSymbol.SHIELD)
-                if (rec.verifiedRouteRevision != routeRev) {
+                if (!rec.revoked && rec.verifiedRouteRevision != routeRev) {
                     NoticeStrip(stringResource(R.string.orca_route_changed), Tone.WARNING, UiSymbol.ALERT)
+                    FilledTonalButton(onClick = { verifyRoute(rec) }, enabled = !busy,
+                        modifier = Modifier.fillMaxWidth().testTag("orca-verify-route")) {
+                        Text(stringResource(R.string.orca_verify_route))
+                    }
                 }
                 if (rec.revoked) {
                     NoticeStrip(stringResource(R.string.orca_revoked), Tone.DANGER, UiSymbol.SHIELD_ALERT)
@@ -280,7 +335,7 @@ internal fun OrcaPairingDialog(
 
             Button(
                 onClick = { runPairAuto() },
-                enabled = !busy,
+                enabled = !busy && (rec == null || rec.revoked),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().testTag("orca-pair-auto")
             ) {
@@ -289,14 +344,14 @@ internal fun OrcaPairingDialog(
 
             FilledTonalButton(
                 onClick = { showImport = !showImport },
-                enabled = !busy,
+                enabled = !busy && (rec == null || rec.revoked),
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().testTag("orca-import-toggle")
             ) {
                 Text(stringResource(R.string.orca_auth_import_offer))
             }
 
-            if (showImport) {
+            if (showImport && (rec == null || rec.revoked)) {
                 OutlinedTextField(
                     value = offerUrl,
                     onValueChange = { offerUrl = it },
@@ -356,10 +411,14 @@ internal fun OrcaPairingDialog(
                 HorizontalDivider()
                 TextButton(
                     onClick = {
-                        authStore.clearLocal(profile.id, orcaCache)
-                        record = null
-                        statusText = null
-                        onChanged()
+                        busy = true
+                        scope.launch(Dispatchers.Main.immediate) {
+                            runCatching { clearAuthorization(rec) }.onFailure {
+                                statusError = true
+                                statusText = errorText(it)
+                            }.onSuccess { statusText = null }
+                            busy = false
+                        }
                     },
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().testTag("orca-remove-local")
@@ -385,7 +444,7 @@ internal fun OrcaPairingDialog(
             body = stringResource(R.string.orca_auth_revoke_confirm),
             icon = UiSymbol.SHIELD_ALERT,
             tone = Tone.DANGER,
-            confirm = DialogAction(stringResource(R.string.orca_auth_revoke_server), { runRevokeOnServer() }, danger = true),
+            confirm = DialogAction(stringResource(R.string.orca_auth_revoke_server), { runRevokeOnServer() }, tag = "orca-confirm-revoke", danger = true),
             dismiss = DialogAction(stringResource(R.string.common_cancel), { confirmRevoke = false })
         )
     }

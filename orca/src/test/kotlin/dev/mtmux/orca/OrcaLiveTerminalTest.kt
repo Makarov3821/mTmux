@@ -41,7 +41,10 @@ class OrcaLiveTerminalTest {
         val dataDir = File(root, "data").absolutePath
 
         connectSsh().use { adminSsh ->
+            val wrongPort = if (port == 65535) 65534 else port + 1
+            assertFalse(OrcaDiscovery.discover(adminSsh, cliPath, dataDir, wrongPort).canAutoPairLoopback)
             val offer = OrcaDiscovery.createMobileOffer(adminSsh, cliPath, dataDir, port)
+            assertEquals(runtimeId, MobileClient.inspectInvitation(adminSsh, port, offer).first)
             val device = MobileClient(adminSsh, port, runtimeId).register(offer)
             try {
                 val events = LinkedBlockingQueue<OrcaTerminalEvent>()
@@ -71,9 +74,19 @@ class OrcaLiveTerminalTest {
                         val desktopRows = snapshot!!.rows ?: 24
                         val pid = checkNotNull(Regex("G0-OFFLINE-([0-9]+)").find(snapshot!!.serialized)).groupValues[1]
 
+                        assertEquals(incarnation, live.incarnationId)
+                        val previewFile = File(root, "work/preview-$pid.txt").apply { writeText("preview") }
+                        assertEquals(previewFile.absolutePath, live.resolvePath(previewFile.name))
                         // Initial VIEW_ONLY mode must refuse input locally without touching remote PTY.
                         assertEquals(OrcaWriteOutcome.REFUSED, live.writeInput("echo NOOP", enter = true).outcome)
 
+                        if (System.getenv("MTMUX_ORCA_LONG_IDLE") == "1") {
+                            val until = System.nanoTime() + TimeUnit.SECONDS.toNanos(75)
+                            while (System.nanoTime() < until) {
+                                val next = events.poll(1, TimeUnit.SECONDS)
+                                assertFalse(next is OrcaTerminalEvent.Closed, "Silent PTY closed despite heartbeat")
+                            }
+                        }
                         // Switch to TAKE_INPUT first: resize is ignored, input allowed while preserving desktop geometry.
                         live.setControlMode(OrcaControlMode.TAKE_INPUT, 68, 26)
                         assertFalse(live.resize(50, 20), "TAKE_INPUT must not resize remote PTY")
@@ -123,6 +136,7 @@ class OrcaLiveTerminalTest {
                 val inv = MobileClient(adminSsh, port, runtimeId).connected(device) { rpc ->
                     OrcaInventory.fetch(rpc, "p1", device.server, runtimeId)
                 }
+                assertTrue(inv.snapshot.complete)
                 val ws = inv.snapshot.workspaces.first()
                 val created = OrcaLiveTerminal.createTerminal(
                     ssh = adminSsh,

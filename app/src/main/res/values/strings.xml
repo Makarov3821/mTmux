@@ -277,6 +277,7 @@
     <string name="clip_terminal_text">Terminal text</string>
     <string name="clip_terminal_selection">Terminal selection</string>
     <string name="keys_page">Shortcut keys page %1$d of %2$d</string>
+    <string name="web_provider_missing">Enable or update Android System WebView, then reload the terminal.</string>
     <string name="web_load_failed">Could not load the terminal page</string>
     <string name="web_renderer_gone">The terminal renderer exited</string>
     <string name="web_reload_terminal">Reload terminal</string>
@@ -546,7 +547,8 @@
     <string name="tmux_backend_label" translatable="false">tmux</string>
     <string name="orca_menu_auth">Orca pairing &amp; diagnostics</string>
     <string name="orca_pairing_required">Orca not paired</string>
-    <string name="orca_route_changed">SSH route changed · re-verify Orca</string>
+    <string name="orca_route_changed">Verify the SSH and Orca target with the saved key.</string>
+    <string name="orca_verify_route">Verify saved device key</string>
     <string name="orca_revoked">Orca authorization revoked</string>
     <string name="orca_incompatible">Orca protocol incompatible</string>
     <string name="orca_idle_stopped">Orca server idle-stopped</string>
@@ -597,4 +599,37 @@
     <string name="home_filter_offline">Offline</string>
     <string name="home_view_servers">Servers</string>
     <string name="home_view_projects">Projects</string>
+    <string name="orca_revoke_unconfirmed">Server revocation unconfirmed. Local record kept for retry.</string>
+    <string name="orca_cached">Cached inventory · refresh pending</string>
+    <string name="orca_partial">Partial inventory · refresh to retry</string>
+    <string name="chat_recent">Resume %1$s · %2$s</string>
+    <string name="chat_badge">Chat · %1$s</string>
+    <string name="chat_running">Running</string>
+    <string name="chat_idle">Idle</string>
+    <string name="chat_input">Waiting for input</string>
+    <string name="chat_approval">Waiting for approval</string>
+    <string name="chat_completed">Completed</string>
+    <string name="chat_failed">Failed</string>
+    <string name="chat_stopped">Stopped</string>
+    <string name="chat_unknown">Unknown</string>
+    <string name="chat_lost">Session unavailable or identity changed. Refresh the server list.</string>
+    <string name="chat_offline">Offline · Showing the last synced conversation</string>
+    <string name="chat_refused">The server declined this action. Check the latest turn.</string>
+    <string name="chat_synced">Synced %1$s</string>
+    <string name="chat_connecting">Connecting and checking history…</string>
+    <string name="chat_readonly">Read only · Server version or capabilities limit controls</string>
+    <string name="chat_gap">History reloaded. Some earlier messages may be missing.</string>
+    <string name="chat_older">Load earlier messages</string>
+    <string name="chat_uncertain">Delivery is unconfirmed. Check history before sending again.</string>
+    <string name="chat_review">Reviewed · Edit</string>
+    <string name="chat_desktop">Respond to the pending request in Orca Desktop.</string>
+    <string name="chat_message">Message</string>
+    <string name="chat_stop">Stop current turn</string>
+    <string name="chat_send">Send message</string>
+    <string name="chat_copy">Copy</string>
+    <string name="chat_you">You</string>
+    <string name="chat_question">Question</string>
+    <string name="chat_request">Approval request</string>
+    <string name="chat_tool">Tool</string>
+    <string name="chat_notice">Notice</string>
 </resources>

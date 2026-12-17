@@ -1,5 +1,7 @@
 package dev.mtmux
 
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.appcompat.app.AppCompatActivity
@@ -68,8 +70,18 @@ class MainActivity : AppCompatActivity() {
     private val closer = java.util.concurrent.Executors.newSingleThreadExecutor()
     private var terminalView: TerminalView? = null
     private var client: SshClient? = null
-    private var orcaTerminal: OrcaLiveTerminal? = null
-    private var orcaControlMode by mutableStateOf(OrcaControlMode.PHONE_FIT)
+    @Volatile private var orcaTerminal: OrcaLiveTerminal? = null
+    private var orcaController: OrcaTerminalController? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var orcaRetry: Job? = null
+    private var resumeOrca = false
+    private var orcaWritePending = 0
+    private var uncertainDraftTarget: String? = null
+    private val drafts = mutableMapOf<String, String>()
+    private val draft = TerminalDraft()
+    private val voiceDraftTargets = mutableStateMapOf<String,Boolean>()
+    private var draftTarget by mutableStateOf("")
+    private var orcaControlMode by mutableStateOf(OrcaControlMode.VIEW_ONLY)
     private var orcaTarget by mutableStateOf<RecentTask?>(null)
     private var orcaRemoteCols by mutableIntStateOf(0)
     private var orcaRemoteRows by mutableIntStateOf(0)
@@ -100,6 +112,8 @@ class MainActivity : AppCompatActivity() {
     private var rows = 24
     private val profileRepository by lazy { ServerProfiles(this) }
     private var recentTasks by mutableStateOf(emptyList<RecentTask>())
+    private var chatTask by mutableStateOf<TaskConnection?>(null)
+    private val chatDrafts = mutableMapOf<ChatKey, ChatDraft>()
     private var reconnectTarget by mutableStateOf<TaskConnection?>(null)
     private var activeProfile: ServerProfile? = null
     private var showConfig by mutableStateOf(true)
@@ -167,6 +181,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyOrcaGeometry() {
+        terminalView?.viewOnly(orcaTerminal != null && orcaControlMode == OrcaControlMode.VIEW_ONLY)
         val fixed = orcaTerminal != null && orcaControlMode != OrcaControlMode.PHONE_FIT && orcaRemoteCols > 0 && orcaRemoteRows > 0
         if (fixed) terminalView?.fixedGeometry(orcaRemoteCols, orcaRemoteRows)
         else terminalView?.fixedGeometry(0, 0)
@@ -176,6 +191,16 @@ class MainActivity : AppCompatActivity() {
         DebugLog.event(DebugLog.Event.DISCONNECT,generation.toInt(),if(client!=null) 1 else 0)
         if(client!=null) DebugLog.event(DebugLog.Event.OUTPUT_SUMMARY,generation.toInt(),renderedBytes.coerceAtMost(Int.MAX_VALUE.toLong()).toInt())
         generation++
+        orcaRetry?.cancel()
+        orcaRetry = null
+        networkCallback?.let { callback ->
+            runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
+            networkCallback = null
+        }
+        orcaController?.close()
+        orcaController = null
+        if (orcaWritePending > 0) uncertainDraftTarget = draftScopeKey
+        orcaWritePending = 0
         orcaResizeJob?.cancel()
         orcaResizeJob = null
         val previousOrca = orcaTerminal
@@ -194,7 +219,7 @@ class MainActivity : AppCompatActivity() {
         wireToken = ""
         busy = false
         pastePending = false
-        orcaControlMode = OrcaControlMode.PHONE_FIT
+        orcaControlMode = OrcaControlMode.VIEW_ONLY
         terminalView?.fixedGeometry(0, 0)
         terminalView?.connection("")
         if (clear) {
@@ -219,6 +244,10 @@ class MainActivity : AppCompatActivity() {
         updateCapturePolicy()
         desktopShortcut.sync()
         DebugLog.event(DebugLog.Event.RESUME)
+        if (resumeOrca) {
+            resumeOrca = false
+            retryOrca(0)
+        }
     }
     override fun onPause() {
         capturePaused = true
@@ -228,6 +257,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onStop() {
         DebugLog.event(DebugLog.Event.STOP)
+        resumeOrca = !showConfig && (orcaTerminal != null || orcaRetry?.isActive == true ||
+            (busy && reconnectTarget?.task?.isOrca == true))
         super.onStop()
         disconnect(TerminalStatus(uiText(R.string.status_backgrounded)))
         warmConnections.setActive(false)
@@ -258,6 +289,7 @@ class MainActivity : AppCompatActivity() {
         if (token != wireToken || token.isEmpty()) return
         val epoch = connection.token() ?: return
         if (bytes.size > 65536) {
+            pastePending = false
             status = TerminalStatus(uiText(R.string.status_input_too_long), alert = true)
             return
         }
@@ -278,13 +310,19 @@ class MainActivity : AppCompatActivity() {
             status = TerminalStatus(uiText(R.string.status_orca_view_only), alert = true)
             return
         }
-        val payload = bytes.toString(Charsets.UTF_8)
+        val payload = runCatching { bytes.decodeToString(throwOnInvalidSequence = true) }.getOrElse {
+            pastePending = false
+            status = TerminalStatus(uiText(R.string.status_orca_write_refused), alert = true)
+            return
+        }
+        orcaWritePending++
         try {
             writer.execute {
                 if (orcaTerminal !== live || token != wireToken) return@execute
                 val result = live.writeInput(payload, enter = false)
                 runOnUiThread {
                     if (orcaTerminal !== live || token != wireToken) return@runOnUiThread
+                    orcaWritePending--
                     when (result.outcome) {
                         OrcaWriteOutcome.ACCEPTED -> onWritten?.invoke()
                         OrcaWriteOutcome.REFUSED -> {
@@ -292,6 +330,7 @@ class MainActivity : AppCompatActivity() {
                             status = TerminalStatus(uiText(R.string.status_orca_write_refused), alert = true)
                         }
                         OrcaWriteOutcome.DELIVERY_UNKNOWN -> {
+                            uncertainDraftTarget = draftScopeKey
                             pastePending = false
                             status = TerminalStatus(uiText(R.string.status_orca_delivery_unknown), alert = true)
                         }
@@ -342,7 +381,43 @@ class MainActivity : AppCompatActivity() {
         }.isSuccess
     }
 
-    private fun connectOrcaTask(login: Login, profile: ServerProfile, recent: RecentTask, handedOff: SshClient? = null) {
+    private fun clearOrcaReferences(profileId: String) = runOnUiThread {
+        chatDrafts.keys.removeAll { it.profileId == profileId }
+        val prefix = "orca:$profileId:"
+        drafts.keys.removeAll { it.startsWith(prefix) }
+        voiceDraftTargets.keys.toList().filter { it.startsWith(prefix) }.forEach { voiceDraftTargets.remove(it) }
+        if (draftTarget.startsWith(prefix)) {
+            draft.text = ""
+            draftTarget = ""
+        }
+        if (uncertainDraftTarget?.startsWith(prefix) == true) uncertainDraftTarget = null
+        if (reconnectTarget?.task?.let { it.profileId == profileId && it.isOrca } == true) reconnectTarget = null
+        if (orcaTarget?.profileId == profileId) {
+            orcaTarget = null
+            terminalView?.resetScreen()
+            renderedBytes = 0
+        }
+        recentTasks = profileRepository.recent()
+    }
+
+    private fun retryOrca(retry: Int) {
+        val selection = reconnectTarget ?: return
+        val task = selection.task?.takeIf { it.isOrca && it.orcaIncarnationId.isNotBlank() } ?: return
+        if (retry > 4 || showConfig) return
+        val epoch = generation
+        orcaRetry?.cancel()
+        orcaRetry = scope.launch {
+            delay(if (retry == 0) 100L else 500L shl (retry - 1))
+            if (epoch != generation || showConfig || !terminalReady || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) return@launch
+            val current = profileRepository.all().firstOrNull { selection.matches(it) } ?: return@launch
+            val login = runCatching { profileRepository.login(current) }.getOrNull() ?: return@launch
+            orcaRetry = null
+            connectOrcaTask(login, current, task, retry = retry)
+        }
+    }
+
+    private fun connectOrcaTask(login: Login, profile: ServerProfile, recent: RecentTask,
+                                handedOff: SshClient? = null, retry: Int = 0) {
         showConfig = false
         reconnectTarget = TaskConnection(profile, recent)
         disconnect(TerminalStatus(uiText(R.string.status_connecting)), clear = true)
@@ -371,69 +446,8 @@ class MainActivity : AppCompatActivity() {
         connection.observe { DebugLog.connectionTrace(DebugLog.Owner.CONNECT, attempt.toInt(), it, traceAttempt) }
         client = connection
 
-        val eventLock = Any()
-        var readyForEvents = false
-        val earlyEvents = mutableListOf<OrcaTerminalEvent>()
-        var liveRef: OrcaLiveTerminal? = null
-
-        fun handleOrcaEvent(ev: OrcaTerminalEvent) {
-            val live = liveRef ?: return
-            when (ev) {
-                is OrcaTerminalEvent.Subscribed -> Unit
-                is OrcaTerminalEvent.Snapshot -> {
-                    val snapCols = ev.cols
-                    val snapRows = ev.rows
-                    runOnUiThread {
-                        if (attempt != generation || orcaTerminal !== live) return@runOnUiThread
-                        if (snapCols != null && snapRows != null) {
-                            orcaRemoteCols = snapCols
-                            orcaRemoteRows = snapRows
-                            applyOrcaGeometry()
-                        }
-                        val token = wireToken
-                        val bytes = ev.serialized.toByteArray(Charsets.UTF_8)
-                        if (bytes.isNotEmpty()) {
-                            terminalView?.renderAsync(bytes, token, snapshot = true)
-                        }
-                    }
-                }
-                is OrcaTerminalEvent.Output -> {
-                    val token = wireToken
-                    val bytes = ev.chunk.toByteArray(Charsets.UTF_8)
-                    terminalView?.renderAsync(bytes, token, snapshot = false) {
-                        live.acknowledgeParsed(ev.utf16Units)
-                    }
-                }
-                is OrcaTerminalEvent.Resized -> {
-                    runOnUiThread {
-                        if (attempt != generation || orcaTerminal !== live) return@runOnUiThread
-                        orcaRemoteCols = ev.cols
-                        orcaRemoteRows = ev.rows
-                        applyOrcaGeometry()
-                    }
-                }
-                is OrcaTerminalEvent.Closed -> {
-                    runOnUiThread {
-                        if (attempt == generation && orcaTerminal === live) {
-                            disconnect(TerminalStatus(uiText(if (ev.idleStopped) R.string.status_orca_idle_stopped else R.string.status_terminal_closed)))
-                        }
-                    }
-                }
-            }
-        }
-
-        val onEvent: (OrcaTerminalEvent) -> Unit = { ev ->
-            val dispatchNow = synchronized(eventLock) {
-                if (!readyForEvents) {
-                    earlyEvents.add(ev)
-                    false
-                } else {
-                    true
-                }
-            }
-            if (dispatchNow) handleOrcaEvent(ev)
-        }
-
+        var controller = OrcaTerminalController()
+        var authGeneration = -1L
         scope.launch {
             try {
                 val (live, record) = withContext(Dispatchers.IO) {
@@ -442,14 +456,16 @@ class MainActivity : AppCompatActivity() {
                     if (recent.hostKey.isNotEmpty() && pinned != recent.hostKey) throw AppError(R.string.err_trust_changed)
                     val record = orcaAuthStore.record(profile.id)
                         ?: throw IllegalStateException("Orca not paired")
-                    if (record.revoked) throw OrcaAuthRejectedException()
-                    if (record.verifiedRouteRevision != profileRepository.sshRouteRevision(profile)) {
+                    authGeneration = record.authGeneration
+                    if (recent.orcaGeneration != 0L && recent.orcaGeneration != authGeneration) throw AppError(R.string.err_profile_changed)
+                    if (record.revoked) throw AppError(R.string.orca_revoked)
+                    if (record.verifiedRouteRevision != profileRepository.orcaTargetRevision(profile)) {
                         throw AppError(R.string.orca_route_changed)
                     }
                     if (recent.orcaRuntimeId.isNotEmpty() && record.runtimeId != recent.orcaRuntimeId) {
                         throw AppError(R.string.err_profile_changed)
                     }
-                    val device = orcaAuthStore.loadDevice(profile.id)
+                    val device = orcaAuthStore.loadDevice(profile.id, authGeneration)
                         ?: throw IllegalStateException("Orca key unavailable")
 
                     if (pooled != null) connection.reportReuse()
@@ -479,8 +495,8 @@ class MainActivity : AppCompatActivity() {
                         expectedIncarnationId = recent.orcaIncarnationId.takeIf { it.isNotEmpty() },
                         cols = cols,
                         rows = rows,
-                        initialMode = OrcaControlMode.PHONE_FIT,
-                        onEvent = onEvent
+                        initialMode = OrcaControlMode.VIEW_ONLY,
+                        onEvent = controller::offer
                     )
 
                     val attached = try {
@@ -492,7 +508,8 @@ class MainActivity : AppCompatActivity() {
                             error !is HostKeyRejected &&
                             error !is IllegalStateException
                         if (!retryable) throw error
-                        synchronized(eventLock) { earlyEvents.clear() }
+                        controller.close()
+                        controller = OrcaTerminalController()
                         connection.close()
                         connection = freshConnection()
                         withContext(Dispatchers.Main) {
@@ -508,43 +525,95 @@ class MainActivity : AppCompatActivity() {
                     closer.execute { runCatching { live.detach() }; runCatching { connection.close() } }
                     return@launch
                 }
-                liveRef = live
+                if (orcaAuthStore.generation(profile.id) != authGeneration) {
+                    controller.close()
+                    live.close()
+                    throw AppError(R.string.err_profile_changed)
+                }
+                orcaController = controller
                 orcaTerminal = live
-                orcaControlMode = OrcaControlMode.PHONE_FIT
-                busy = false
-                DebugLog.event(DebugLog.Event.CONNECTED, attempt.toInt(), 1)
+                val callback = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        scope.launch(Dispatchers.IO) { if (orcaTerminal === live) live.checkConnection() }
+                    }
+                }
+                runCatching {
+                    getSystemService(ConnectivityManager::class.java)?.registerDefaultNetworkCallback(callback)
+                    networkCallback = callback
+                }
+                orcaControlMode = OrcaControlMode.VIEW_ONLY
                 connectedSession = null
                 replyPane = null
-                draftScopeKey = "${login.trustEndpoint}/${login.user}/orca:${record.runtimeId}:${recent.orcaHandle}"
+                draftScopeKey = "orca:${profile.id}:$authGeneration:${record.runtimeId}:${recent.orcaHandle}:${live.incarnationId}"
                 target = "${login.user}@${login.host}:${login.port}"
                 targetSession = recent.sessionName
-                wireToken = "$attempt:orca:${recent.orcaHandle}"
-                connectSteps = emptyList()
+                val token = "$attempt:orca:${recent.orcaHandle}"
+                wireToken = token
                 terminalView?.resetScreen()
-                terminalView?.fixedGeometry(0, 0)
-                terminalView?.connection(wireToken, wideTablesAvailable = false)
-                status = TerminalStatus(uiText(R.string.status_connected_orca))
+                terminalView?.connection(token, wideTablesAvailable = false)
+                terminalView?.viewOnly(true)
                 val savedTask = recent.copy(
                     hostKey = pins.getString(profile.trustEndpoint(), null) ?: recent.hostKey,
-                    orcaRuntimeId = record.runtimeId,
+                    orcaRuntimeId = record.runtimeId, orcaGeneration = authGeneration,
+                    orcaIncarnationId = live.incarnationId.orEmpty(),
+                    orcaWorktreePath = live.worktreePath ?: recent.orcaWorktreePath,
                     usedAt = System.currentTimeMillis()
                 )
-                orcaTarget = savedTask
-                reconnectTarget = TaskConnection(profile, savedTask)
-                runCatching {
-                    profileRepository.rememberTask(savedTask)
-                    recentTasks = profileRepository.recent()
+                var first = true
+                fun geometry(c: Int?, r: Int?) {
+                    if (c != null && r != null && c > 0 && r > 0) {
+                        orcaRemoteCols = c
+                        orcaRemoteRows = r
+                        applyOrcaGeometry()
+                    }
                 }
-                val backlog = synchronized(eventLock) {
-                    readyForEvents = true
-                    earlyEvents.toList().also { earlyEvents.clear() }
-                }
-                backlog.forEach(::handleOrcaEvent)
+                controller.start(scope,
+                    current = { attempt == generation && orcaTerminal === live && wireToken == token },
+                    render = { event, done ->
+                        when (event) {
+                            is OrcaTerminalEvent.Snapshot -> {
+                                geometry(event.cols, event.rows)
+                                terminalView?.renderAsync(event.serialized.toByteArray(), token, snapshot = true, onParsed = done)
+                            }
+                            is OrcaTerminalEvent.Output -> terminalView?.renderAsync(event.chunk.toByteArray(), token, onParsed = done)
+                            is OrcaTerminalEvent.Resized -> { geometry(event.cols, event.rows); done() }
+                            else -> done()
+                        }
+                    },
+                    parsed = { event ->
+                        if (event is OrcaTerminalEvent.Output) live.acknowledgeParsed(event.utf16Units)
+                        if (first && event is OrcaTerminalEvent.Snapshot) {
+                            first = false
+                            busy = false
+                            connectSteps = emptyList()
+                            DebugLog.event(DebugLog.Event.CONNECTED, attempt.toInt(), 1)
+                            status = if (uncertainDraftTarget == draftScopeKey)
+                                TerminalStatus(uiText(R.string.status_orca_delivery_unknown), alert = true)
+                            else TerminalStatus(uiText(R.string.status_connected_orca))
+                            orcaTarget = savedTask
+                            reconnectTarget = TaskConnection(profile, savedTask)
+                            runCatching {
+                                profileRepository.rememberTask(savedTask)
+                                recentTasks = profileRepository.recent()
+                            }
+                        }
+                    },
+                    disconnected = { event ->
+                        disconnect(TerminalStatus(uiText(if (event.idleStopped)
+                            R.string.status_orca_idle_stopped else R.string.status_terminal_closed)))
+                        if (event.retryable) retryOrca(if (first) retry + 1 else 1)
+                    }
+                )
             } catch (error: Exception) {
                 val cancelled = attempt != generation || error is CancellationException || (error is CodedError && error.code == ErrorCode.CANCELLED)
                 DebugLog.event(if (cancelled) DebugLog.Event.CONNECTION_CANCELLED else DebugLog.Event.CONNECTION_FAILED, attempt.toInt(), error = error)
-                if (error is OrcaAuthRejectedException) {
-                    runCatching { orcaAuthStore.markRevoked(profile.id) }
+                controller.close()
+                if (error is OrcaAuthRejectedException && !cancelled) {
+                    val revoked = withContext(Dispatchers.IO) {
+                        orcaAuthStore.markRevoked(profile.id, authGeneration, OrcaInventoryCache(applicationContext))
+                            .also { if (it) profileRepository.forgetOrca(profile.id) }
+                    }
+                    if (revoked) clearOrcaReferences(profile.id)
                 }
                 connection.close()
                 if (attempt == generation) {
@@ -573,9 +642,19 @@ class MainActivity : AppCompatActivity() {
                             TerminalStatus(uiText(R.string.status_host_key_blocked))
                         }
                         is OrcaAuthRejectedException -> TerminalStatus(uiText(R.string.orca_revoked))
+                        is OrcaSocketClosedException -> TerminalStatus(uiText(if (error.isIdleStopped)
+                            R.string.status_orca_idle_stopped else R.string.orca_unavailable))
                         is OrcaIncompatibleVersionException -> TerminalStatus(uiText(R.string.orca_incompatible))
                         else -> TerminalStatus(errorText(error))
                     }
+                    val transient = when (error) {
+                        is OrcaSocketClosedException -> error.code in setOf(1001,1006,1011,1012,1013) && !error.isIdleStopped
+                        is java.io.IOException -> true
+                        is ConnectionFailure -> error.reason in setOf(FailureReason.UNREACHABLE, FailureReason.CONNECT,
+                            FailureReason.CONNECTION_CLOSED, FailureReason.TIMEOUT, FailureReason.UNKNOWN_HOST, FailureReason.REFUSED)
+                        else -> false
+                    }
+                    if (!cancelled && transient) retryOrca(retry + 1)
                 }
             }
         }
@@ -747,11 +826,7 @@ class MainActivity : AppCompatActivity() {
         }
         var remoteTouch by remember { mutableStateOf(terminalPreferences.getBoolean("remoteTouch", true)) }
         var scrollSensitivity by remember { mutableFloatStateOf(savedScrollSpeed(terminalPreferences)) }
-        val draft = remember { TerminalDraft() }
-        val voiceDraftTargets = remember { mutableStateMapOf<String,Boolean>() }
         val voiceSendWithEnter = rememberVoiceSendWithEnter()
-        var draftTarget by remember { mutableStateOf("") }
-        val drafts = remember { mutableMapOf<String, String>() }
         LaunchedEffect(wireToken, draftScopeKey) {
             if (wireToken.isNotEmpty() && draftScopeKey != draftTarget) {
                 drafts[draftTarget] = draft.text
@@ -783,7 +858,8 @@ class MainActivity : AppCompatActivity() {
         val sticky=remember(wireToken,draftScopeKey,replyPane?.identity,showConfig) {StickyKeys()}
         val keyToken=wireToken
         val keyBinding=replyPane
-        val keysEnabled=!showConfig && keyToken.isNotEmpty() && !pastePending && !busy && preview==null &&
+        val keysEnabled=(orcaTerminal == null || orcaControlMode != OrcaControlMode.VIEW_ONLY) &&
+            !showConfig && keyToken.isNotEmpty() && !pastePending && !busy && preview==null &&
             wideTableJob == null && wideTable == null
         fun clearModifiers() { if(sticky.modifiers!=0) {sticky.clear(); directInput.modifiers=0; directInput.restart()} }
         LaunchedEffect(keysEnabled,showTools,quickReplyTarget,copySnapshot,editorOpen) {
@@ -827,6 +903,19 @@ class MainActivity : AppCompatActivity() {
         fun openTask(profile: ServerProfile, task: RecentTask?, handedOff: SshClient? = null) {
             reconnectTarget = TaskConnection(profile, task)
             showConfig = false
+            if (task?.isChat == true) {
+                handedOff?.close()
+                disconnect(clear = true)
+                activeProfile = profile
+                chatTask = TaskConnection(profile, task)
+                focusManager.clearFocus(force = true)
+                keyboard?.hide()
+                return
+            }
+            if (terminalPageError != null) {
+                handedOff?.close()
+                return
+            }
             try {
                 if (task?.isOrca == true) {
                     connectOrcaTask(profileStore.login(profile), profile, task, handedOff)
@@ -850,6 +939,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         fun home() {
+            chatTask = null
             disconnect(TerminalStatus(uiText(R.string.status_returned_home)))
             terminalPageError = null
             resumeAfterWebReload = null
@@ -930,10 +1020,21 @@ class MainActivity : AppCompatActivity() {
                             status=TerminalStatus(uiText(R.string.preview_error),alert=true)
                         } else client?.let {connection ->
                             hideVoiceKeyboard()
-                            preview=PreviewRequest(if(parsed.scheme=="file") parsed.path.orEmpty() else normalized,token,connection,replyPane,connectedPath,
+                            val request = PreviewRequest(if(parsed.scheme=="file") parsed.path.orEmpty() else normalized,token,connection,replyPane,connectedPath,
                                 activeProfile?.let {privacySettings.label(it,privacyDisplay)} ?: getString(R.string.terminal_current_server),
                                 host=activeProfile?.host,
                                 worktreeBase=orcaTarget?.orcaWorktreePath?.takeIf { it.isNotEmpty() })
+                            val live = orcaTerminal
+                            if (live == null || request.target.startsWith('/') || request.target.startsWith("~/")) {
+                                preview = request
+                            } else scope.launch {
+                                val resolved = withContext(Dispatchers.IO) {
+                                    runCatching { live.resolvePath(request.target) }.getOrNull()
+                                }
+                                if (token == wireToken && orcaTerminal === live && !showConfig && preview == null) {
+                                    preview = if (resolved == null) request else request.copy(target = resolved)
+                                }
+                            }
                         }
                     }
                     else -> status=TerminalStatus(uiText(R.string.preview_unsupported),alert=true)
@@ -990,7 +1091,17 @@ class MainActivity : AppCompatActivity() {
         DisposableEffect(directInput) { onDispose { directInput.retire() } }
         MaterialTheme(colorScheme = appColors(dark,palette),typography=appTypography,shapes=appShapes) {
             Surface(Modifier.fillMaxSize()) {
-                BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
+                val selected = chatTask
+                if (selected != null) key(selected) {
+                    val task = checkNotNull(selected.task)
+                    OrcaChatScreen(selected.profile, task, profileStore, orcaAuthStore,
+                        chatDrafts.getOrPut(task.chatKey()) { ChatDraft() },
+                        privacySettings.label(selected.profile, privacyDisplay),
+                        privacySettings.maskPath(task.windowName, privacyDisplay),
+                        onBack = { home() },
+                        onConnected = { recentTasks = profileStore.recent() },
+                        onRevoked = { clearOrcaReferences(selected.profile.id) })
+                } else BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
                 // IME only clips the visible lower part. The WebView/grid keeps its full
                 // keyboard-free size, so focus changes cannot resize/reflow remote tmux.
                 // With adjustResize the window itself can shrink for the IME (seen on API 35 with direct
@@ -1029,7 +1140,18 @@ class MainActivity : AppCompatActivity() {
                         AppIconButton(UiSymbol.LATEST,latestLabel,{latest()},Modifier.testTag("terminal-latest"),tone=IconTone.PLAIN,iconSize=20.dp)
                     }
                     Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp).clipToBounds().onSizeChanged { visibleTerminalHeight = it.height; terminalView?.viewport(it.height / density.density) }.testTag("terminal-panel")) {
-                    if (terminalPageError == null) AndroidView(factory = { context ->
+                    val missingWebView = terminalPageError == null && remember {
+                        android.webkit.WebView.getCurrentWebViewPackage() == null
+                    }
+                    if (missingWebView) {
+                        LaunchedEffect(Unit) {
+                            val message = uiText(R.string.web_provider_missing)
+                            terminalReady = false
+                            terminalPageError = message
+                            resumeAfterWebReload = null
+                            disconnect(TerminalStatus(message), clear = true)
+                        }
+                    } else if (terminalPageError == null) AndroidView(factory = { context ->
                         TerminalView(context,
                             onReady = { c, r -> cols = c; rows = r; terminalReady = true; terminalView?.appearance(currentDark,force=true,palette=currentPalette); terminalView?.scrollSensitivity(scrollSensitivity); terminalView?.font(fontSize); terminalView?.remoteTouch(remoteTouch); terminalView?.viewport(visibleTerminalHeight / density.density) },
                             onResize = { c, r ->
@@ -1040,7 +1162,11 @@ class MainActivity : AppCompatActivity() {
                                         orcaResizeJob?.cancel()
                                         orcaResizeJob = scope.launch(Dispatchers.IO) {
                                             delay(120)
-                                            runCatching { live.resize(c, r) }
+                                            val ok = runCatching { live.resize(c, r) }.getOrDefault(false)
+                                            if (!ok) withContext(Dispatchers.Main) {
+                                                if (orcaTerminal === live && orcaControlMode == OrcaControlMode.PHONE_FIT)
+                                                    status = TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
+                                            }
                                         }
                                     }
                                 } else {
@@ -1253,9 +1379,10 @@ class MainActivity : AppCompatActivity() {
                         onPreferences = { font, speed, touch ->
                         fontSize=font;scrollSensitivity=speed;remoteTouch=touch
                         terminalView?.font(font);terminalView?.scrollSensitivity(speed);terminalView?.remoteTouch(touch)
-                    }, onOpenOrca = { profile, item ->
+                    }, onOrcaCleared = ::clearOrcaReferences, onOpenOrca = { profile, item ->
                         val hostKey = pins.getString(profile.trustEndpoint(), null).orEmpty()
                         val record = orcaAuthStore.record(profile.id)
+                        val chat = item.ref.kind == SessionKind.CHAT
                         val orcaTask = RecentTask(
                             profileId = profile.id,
                             host = profile.host,
@@ -1264,11 +1391,14 @@ class MainActivity : AppCompatActivity() {
                             path = profile.path,
                             hostKey = hostKey,
                             identity = null,
-                            sessionName = item.title,
+                            sessionName = if (chat) item.ref.chatLabel() else item.title,
                             windowName = item.subtitle ?: item.workspace?.name.orEmpty(),
                             route = profile.routeContext(),
-                            backend = "orca",
-                            orcaRuntimeId = record?.runtimeId.orEmpty(),
+                            backend = if (chat) "orca-chat" else "orca",
+                            orcaWorkspaceId = item.ref.workspaceId.orEmpty(),
+                            orcaAgent = item.ref.agent.orEmpty(),
+                            orcaRuntimeId = item.ref.runtimeId.orEmpty(),
+                            orcaGeneration = if (chat) item.ref.authGeneration else record?.authGeneration ?: 0L,
                             orcaHandle = item.ref.handle ?: item.ref.stableId,
                             orcaIncarnationId = item.ref.incarnationId.orEmpty(),
                             orcaWorktreePath = item.workspace?.path.orEmpty()
@@ -1297,7 +1427,7 @@ class MainActivity : AppCompatActivity() {
                         InsetPanel {
                             Text(stringResource(R.string.orca_mode_title), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                             SegmentedChoice(
-                                options = listOf(OrcaControlMode.VIEW_ONLY, OrcaControlMode.TAKE_INPUT, OrcaControlMode.PHONE_FIT),
+                                options = if (live.writable) OrcaControlMode.entries else listOf(OrcaControlMode.VIEW_ONLY),
                                 selected = orcaControlMode,
                                 label = { mode ->
                                     stringResource(when (mode) {
@@ -1410,7 +1540,7 @@ class MainActivity : AppCompatActivity() {
                 copySnapshot?.let { snapshot -> TerminalCopyDialog(snapshot, fontSize, dark, onClose={copySnapshot=null}) }
                 wideTable?.let { WideTableDialog(it, fontSize, dark, palette, onClose = { wideTable = null }) }
                 if (editorOpen) {
-                    val valid=editorToken==wireToken && editorTarget==draftScopeKey && wireToken.isNotEmpty()
+                    val valid=keysEnabled && editorToken==wireToken && editorTarget==draftScopeKey && wireToken.isNotEmpty()
                     val sendWithEnter=voiceDraftTargets[draftScopeKey]==true && voiceSendWithEnter
                     AppSheet(onDismiss={if(!pastePending) editorOpen=false},floating=false,dismissible=!pastePending) {
                         Column(Modifier.fillMaxWidth().imePadding().padding(horizontal=8.dp).padding(bottom=8.dp),

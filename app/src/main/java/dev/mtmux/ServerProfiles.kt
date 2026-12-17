@@ -34,6 +34,18 @@ class ServerProfiles(context: Context) {
         }
         return Base64.getEncoder().encodeToString(digest.digest())
     }
+    fun orcaTargetRevision(profile: ServerProfile): String {
+        val target = listOf(sshRouteRevision(profile), profile.orcaPort.toString(),
+            profile.orcaCliPath, profile.orcaDataDir).joinToString("\u0000")
+        return Base64.getEncoder().encodeToString(
+            java.security.MessageDigest.getInstance("SHA-256").digest(target.toByteArray()))
+    }
+
+    fun forgetOrca(profileId: String) {
+        val retained = recent().filterNot { it.isOrca && it.profileId == profileId }
+        check(preferences.edit().putString("recent-tasks", encodeTasks(retained)).commit())
+    }
+
     fun last(): String? = preferences.getString("last", null)
     /** Opaque revision for foreground SSH reuse; includes credentials and every scoped host pin. */
     fun connectionRevision(profile: ServerProfile): String {
@@ -60,7 +72,8 @@ class ServerProfiles(context: Context) {
         check(all().any { task.matches(it) }) { "profile changed; recent task not saved" }
         val tasks = listOf(task) + recent().filterNot {
             if (task.isOrca) {
-                it.isOrca && it.profileId == task.profileId &&
+                it.backend == task.backend && it.profileId == task.profileId &&
+                    (!task.isChat || it.orcaGeneration == task.orcaGeneration && it.orcaWorkspaceId == task.orcaWorkspaceId && it.orcaAgent == task.orcaAgent) &&
                     it.orcaRuntimeId == task.orcaRuntimeId && it.orcaHandle == task.orcaHandle
             } else {
                 !it.isOrca && it.profileId == task.profileId && (it.identity == task.identity ||
@@ -106,8 +119,16 @@ class ServerProfiles(context: Context) {
         val profiles = if (existing.any { it.id == profile.id }) existing.map { if (it.id == profile.id) profile else it } else existing + profile
         val editor = preferences.edit().putString("profiles", encode(profiles)).putString("last", profile.id)
         val previous = all().firstOrNull { it.id == profile.id }
-        if (previous != null && (previous.host != profile.host || previous.port != profile.port ||
-                previous.user != profile.user || previous.path != profile.path || previous.routeContext() != profile.routeContext())) editor.remove("probe:${profile.id}").remove("cache:${profile.id}").putString("recent-tasks", encodeTasks(recent().filterNot { it.profileId == profile.id }))
+        if (previous != null) {
+            val routeChanged = previous.host != profile.host || previous.port != profile.port ||
+                previous.user != profile.user || previous.routeContext() != profile.routeContext()
+            val tmuxChanged = routeChanged || previous.path != profile.path
+            val orcaChanged = orcaTargetRevision(previous) != orcaTargetRevision(profile)
+            if (tmuxChanged) editor.remove("probe:${profile.id}").remove("cache:${profile.id}")
+            if (tmuxChanged || orcaChanged) editor.putString("recent-tasks", encodeTasks(recent().filterNot {
+                it.profileId == profile.id && (if (it.isOrca) orcaChanged else tmuxChanged && it.binding != null)
+            }))
+        }
         if (encrypted != null) editor.putString("credential:${profile.id}", encrypted)
         // Local encryption and validation finish before any trust record is written.
         val added = verifiedPins.filter { (endpoint, key) ->

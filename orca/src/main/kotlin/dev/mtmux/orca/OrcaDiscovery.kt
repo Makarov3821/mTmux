@@ -13,10 +13,11 @@ data class OrcaDiscoveryResult(
     val port: Int?,
     val loopbackOnly: Boolean?,
     val installMode: String?,
-    val capabilities: Set<String>
+    val capabilities: Set<String>,
+    val fixedLoopback: Boolean = false
 ) {
     val isReady: Boolean get() = state.equals("ready", ignoreCase = true)
-    val canAutoPairLoopback: Boolean get() = isReady && port != null && loopbackOnly == true
+    val canAutoPairLoopback: Boolean get() = isReady && port != null && loopbackOnly == true && fixedLoopback
 }
 
 enum class OrcaRevokeOutcome { REVOKED, NOT_FOUND, CLI_UNAVAILABLE, FAILED }
@@ -83,13 +84,23 @@ object OrcaDiscovery {
         }
         val parsed = parseStatusOutput(statusRes.output)
         val metaRes = ssh.exec(runtimeMetadataCommand(dataDir), timeoutMs = 10_000)
-        val (discoveredPort, loopbackOnly) = if (metaRes.status == 0 && metaRes.output.isNotBlank()) {
-            parseRuntimeTransports(metaRes.output)
-        } else {
-            null to null
-        }
-        val effectivePort = configuredPort.takeIf { it in 1..65535 } ?: discoveredPort
-        return parsed.copy(port = effectivePort, loopbackOnly = loopbackOnly)
+        val metadata = metaRes.output.takeIf { metaRes.status == 0 && it.isNotBlank() }
+            ?: return parsed.copy(port = configuredPort.takeIf { it in 1..65535 })
+        val root = json(metadata)
+        val pid = parsed.pid
+        val (port, local) = parseRuntimeTransports(metadata)
+        val sameInstance = pid != null && pid > 0 && root["pid"] == JsonPrimitive(pid) &&
+            root["runtimeId"] == JsonPrimitive(parsed.runtimeId) && port != null &&
+            (configuredPort == 0 || configuredPort == port)
+        // The advertised address alone says nothing about whether pair may widen the bind.
+        // Return only the verdict, never process arguments.
+        val fixed = sameInstance && local == true && ssh.exec(
+            """awk 'BEGIN { RS="\0" } prev=="--bind" { count++; ok=($0=="127.0.0.1") }
+              /^--bind=/ { count++; ok=($0=="--bind=127.0.0.1") }
+              { prev=$0 } END { exit !(count==1 && ok) }' /proc/$pid/cmdline""",
+            timeoutMs = 5_000
+        ).status == 0
+        return parsed.copy(port = port, loopbackOnly = local, fixedLoopback = fixed)
     }
 
     /** Generates a Mobile offer pinned to 127.0.0.1. Never passes --mobile-pairing or --rotate. */
@@ -97,14 +108,20 @@ object OrcaDiscovery {
         ssh: SshClient,
         cliPath: String = DEFAULT_CLI,
         dataDir: String = "",
-        expectedPort: Int
+        expectedPort: Int,
+        expectedRuntime: String? = null
     ): MobileOffer {
         require(expectedPort in 1..65535)
+        val before = discover(ssh, cliPath, dataDir, expectedPort)
+        check(before.canAutoPairLoopback && (expectedRuntime == null || before.runtimeId == expectedRuntime))
+        ssh.openLoopback(expectedPort).close()
         val result = ssh.exec(
             cliCommand(cliPath, dataDir, "pair --mobile --address 127.0.0.1"),
             timeoutMs = 15_000
         )
         check(result.status == 0) { "Orca pair failed (${result.status})" }
+        val after = discover(ssh, cliPath, dataDir, expectedPort)
+        check(after.canAutoPairLoopback && after.runtimeId == before.runtimeId && after.pid == before.pid)
         return MobileOffer.fromCli(result.output, expectedPort)
     }
 
@@ -113,9 +130,22 @@ object OrcaDiscovery {
         ssh: SshClient,
         cliPath: String = DEFAULT_CLI,
         dataDir: String = "",
-        deviceId: String
+        deviceId: String,
+        expectedRuntime: String? = null
     ): OrcaRevokeOutcome {
         require(deviceId.isNotBlank() && deviceId.none { it.isISOControl() || it.isWhitespace() })
+        fun listed(): Boolean {
+            val response = ssh.exec(cliCommand(cliPath, dataDir, "pair devices"), timeoutMs = 15_000)
+            check(response.status == 0)
+            return json(response.output).getValue("result").jsonObject.getValue("devices").jsonArray.any {
+                it.jsonObject["deviceId"] == JsonPrimitive(deviceId) && it.jsonObject["scope"] == JsonPrimitive("mobile")
+            }
+        }
+        fun verifyTarget() {
+            if (expectedRuntime != null) check(discover(ssh, cliPath, dataDir).runtimeId == expectedRuntime)
+        }
+        verifyTarget()
+        if (!listed()) return OrcaRevokeOutcome.NOT_FOUND
         val result = ssh.exec(
             cliCommand(cliPath, dataDir, "pair revoke ${Tmux.quote(deviceId)}"),
             timeoutMs = 15_000
@@ -125,9 +155,12 @@ object OrcaDiscovery {
         return runCatching {
             val status = json(result.output)["result"]?.jsonObject?.get("status")?.jsonPrimitive?.contentOrNull
             when (status) {
-                "revoked" -> OrcaRevokeOutcome.REVOKED
+                "revoked" -> {
+                    verifyTarget()
+                    if (!listed()) OrcaRevokeOutcome.REVOKED else OrcaRevokeOutcome.FAILED
+                }
                 "not_found" -> OrcaRevokeOutcome.NOT_FOUND
-                else -> if (json(result.output)["ok"] == JsonPrimitive(true)) OrcaRevokeOutcome.REVOKED else OrcaRevokeOutcome.FAILED
+                else -> OrcaRevokeOutcome.FAILED
             }
         }.getOrDefault(OrcaRevokeOutcome.FAILED)
     }
@@ -141,7 +174,7 @@ object OrcaDiscovery {
         val checks = mutableListOf<OrcaDiagnosticCheck>()
         val trimmedCli = cliPath.trim().ifEmpty { DEFAULT_CLI }
 
-        val cliCheck = ssh.exec("${envPrefix(dataDir)}command -v ${quoteCli(trimmedCli)} && ${quoteCli(trimmedCli)} --version", timeoutMs = 10_000)
+        val cliCheck = ssh.exec("${envPrefix(dataDir)}command -v ${quoteCli(trimmedCli)} && ${envPrefix(dataDir)}${quoteCli(trimmedCli)} --version", timeoutMs = 10_000)
         if (cliCheck.status != 0) {
             checks += OrcaDiagnosticCheck("cli", "failed", "missing")
             return OrcaDiagnosticReport(System.currentTimeMillis(), checks, null)
@@ -162,7 +195,7 @@ object OrcaDiscovery {
 
         val bindStatus = when {
             discovery.port == null -> "failed"
-            discovery.loopbackOnly == true -> "ok"
+            discovery.fixedLoopback -> "ok"
             discovery.loopbackOnly == false -> "warn"
             else -> "unknown"
         }
@@ -243,9 +276,10 @@ object OrcaDiscovery {
             if ((obj["kind"] as? JsonPrimitive)?.contentOrNull != "websocket") continue
             val endpoint = (obj["endpoint"] as? JsonPrimitive)?.contentOrNull ?: continue
             val uri = runCatching { URI(endpoint) }.getOrNull() ?: continue
+            if (foundWs) allLoopback = false
             foundWs = true
             val host = uri.host.orEmpty().lowercase()
-            if (host != "127.0.0.1" && host != "::1" && host != "localhost") {
+            if (uri.scheme != "ws" || host != "127.0.0.1") {
                 allLoopback = false
             }
             if (uri.port in 1..65535 && wsPort == null) {

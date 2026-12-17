@@ -65,10 +65,48 @@ class OrcaPhase1AppTest {
         }
     }
 
+    @Test fun staleCallbacksCannotRevokeOrRebindANewPairingAcrossStores() {
+        val prefs = MemoryPrefs()
+        val box = JvmAesBox()
+        val first = OrcaAuthStore(prefs, box)
+        val second = OrcaAuthStore(prefs, box)
+        val dir = kotlin.io.path.createTempDirectory("orca-auth").toFile()
+        try {
+            val cache = OrcaInventoryCache(dir, MemoryPrefs())
+            val pub = Base64.getEncoder().encodeToString(ByteArray(32) { 1 })
+            val device = MobileDevice.fromStored(pub, "device", 1, ByteArray(32) { 2 })
+            val old = first.save("p", "rt", 6789, "1.4.309", device, "")
+            val verified = second.confirmRoute(old, 6790, "route")
+            assertNull(first.loadDevice("p", old.authGeneration))
+            assertFalse(first.markRevoked("p", old.authGeneration, cache))
+            assertTrue(runCatching { first.confirmRoute(old, 6789, "obsolete") }.isFailure)
+            assertNotNull(first.loadDevice("p", verified.authGeneration))
+            assertTrue(first.markRevoked("p", verified.authGeneration, cache))
+            assertFalse(prefs.contains("secret:p"))
+            assertNull(second.loadDevice("p"))
+            val fresh = second.save("p", "rt", 6790, "1.4.309", device, "route")
+            assertFalse(first.markRevoked("p", verified.authGeneration, cache))
+            assertTrue(runCatching { first.clearLocal("p", cache, verified.authGeneration) }.isFailure)
+            assertEquals(fresh, first.record("p"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun disabledBackendIsNotAReconnectTarget() {
+        val p = ServerProfile(name = "local", host = "host", port = 22, user = "me", path = "tmux",
+            keyAuthentication = false, enableOrca = true)
+        val task = RecentTask(p.id, p.host, 22, "me", "tmux", "pin", null, "task", "ws",
+            route = p.routeContext(), backend = "orca", orcaHandle = "term")
+        assertTrue(task.matches(p.copy(path = "another", enableTmux = false)))
+        assertFalse(task.matches(p.copy(enableOrca = false)))
+        assertFalse(TaskConnection(p, task).matches(p.copy(enableOrca = false)))
+    }
+
     @Test fun orcaAuthSurvivesSshAuthMethodAndTmuxPathChangesAndBlocksLateCacheWrites() {
         val prefs = MemoryPrefs()
         val refreshPrefs = MemoryPrefs()
-        val dir = createTempDir("orca-cache-test")
+        val dir = kotlin.io.path.createTempDirectory("orca-cache-test").toFile()
         try {
             val store = OrcaAuthStore(prefs, JvmAesBox())
             val cache = OrcaInventoryCache(dir, refreshPrefs)
@@ -108,6 +146,14 @@ class OrcaPhase1AppTest {
             assertNotNull(readBack)
             assertEquals(1, readBack!!.items.size)
             assertEquals(AgentState.AWAITING_APPROVAL, readBack.items.single().state)
+            val terminal = snap.items.single()
+            val chat = terminal.copy(title = "PRIVATE_PROMPT", ref = terminal.ref.copy(
+                kind = SessionKind.CHAT, agent = "codex", stableId = "session1", handle = null, incarnationId = null))
+            assertTrue(cache.writeIfCurrent("p1", saved.authGeneration, { store.generation("p1") }, snap.copy(items = listOf(chat))))
+            val restored = cache.read("p1", saved.authGeneration, "rt-1")!!.items.single()
+            assertEquals("codex · session1", restored.title)
+            assertEquals(saved.authGeneration, restored.ref.authGeneration)
+            assertTrue(dir.walk().filter { it.isFile }.none { it.readText().contains("PRIVATE_PROMPT") })
 
             // Cloned identity detection across two profiles sharing pubA.
             store.save("p2", "rt-2", 6768, "1.4.309", MobileDevice.fromStored(pubA, "dev-b", 1, ByteArray(32) { 3 }), "route-v2")
@@ -115,7 +161,22 @@ class OrcaPhase1AppTest {
 
             // Clearing local auth bumps generation, purges cache, and blocks late stale writes.
             val staleGen = saved.authGeneration
-            store.clearLocal("p1", cache)
+            assertFalse(cache.writeIfCurrent("p1", staleGen, { store.generation("p1") }, snap.copy(complete = false)))
+            val other = OrcaAuthStore(prefs, JvmAesBox())
+            val anotherCache = OrcaInventoryCache(dir, refreshPrefs)
+            val race = java.util.concurrent.CompletableFuture.supplyAsync {
+                var checks = 0
+                cache.writeIfCurrent("p1", staleGen, {
+                    val gen = store.generation("p1")
+                    if (++checks == 1) {
+                        java.util.concurrent.CompletableFuture.runAsync {
+                            other.clearLocal("p1", anotherCache)
+                        }.get(3, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                    gen
+                }, snap)
+            }
+            assertFalse(race.get(5, java.util.concurrent.TimeUnit.SECONDS))
             assertNull(store.record("p1"))
             assertNull(cache.read("p1", staleGen, "rt-1"))
             assertFalse(cache.writeIfCurrent("p1", staleGen, { store.generation("p1") }, snap))
@@ -127,7 +188,7 @@ class OrcaPhase1AppTest {
     }
 
     @Test fun orcaRefreshThrottleIsIndependentOfTmuxPath() {
-        val dir = createTempDir("orca-refresh-test")
+        val dir = kotlin.io.path.createTempDirectory("orca-refresh-test").toFile()
         try {
             val cache = OrcaInventoryCache(dir, MemoryPrefs())
             assertTrue(cache.shouldRefresh("p1", "route-1", now = 1_000_000L))

@@ -78,7 +78,8 @@ data class WorkspaceRef(
     val name: String,
     val path: String,
     val branch: String? = null,
-    val executionHost: ExecutionHostRef
+    val executionHost: ExecutionHostRef,
+    val projectName: String? = null
 )
 
 data class SessionRef(
@@ -93,7 +94,9 @@ data class SessionRef(
     val incarnationId: String? = null,
     val ptyId: String? = null,
     val tabId: String? = null,
-    val leafId: String? = null
+    val leafId: String? = null,
+    val agent: String? = null,
+    val authGeneration: Long = 0L
 )
 
 data class InventoryItem(
@@ -179,6 +182,13 @@ class BackendRegistry : Closeable {
      * Records a verified Orca [ServerIdentity] for [profileId] and returns the set of
      * other profile IDs that claim the same server public key or runtimeId (cloned image conflict).
      */
+    /** Discard a refresh that finished after its backend was removed or replaced. */
+    fun recordOrcaIdentity(profileId: String, identity: ServerIdentity, owner: SessionBackend): Set<String>? =
+        synchronized(lock) {
+            if (backends[BackendKey(profileId, BackendKind.ORCA)] !== owner) return null
+            recordOrcaIdentity(profileId, identity)
+        }
+
     fun recordOrcaIdentity(profileId: String, identity: ServerIdentity): Set<String> = synchronized(lock) {
         identities[profileId] = identity
         identities.entries

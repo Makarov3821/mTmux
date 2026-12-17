@@ -20,7 +20,7 @@ class OrcaInventoryCache internal constructor(
         context.getSharedPreferences("orca-refresh", Context.MODE_PRIVATE)
     )
 
-    private val lock = Any()
+    private val lock = OrcaStorageLock
 
     private fun fileFor(profileId: String): File {
         val safe = profileId.replace(Regex("[^A-Za-z0-9._-]"), "_")
@@ -28,36 +28,40 @@ class OrcaInventoryCache internal constructor(
     }
 
     fun read(profileId: String, expectedAuthGeneration: Long, expectedRuntimeId: String? = null): InventorySnapshot? =
-        synchronized(lock) {
+        runCatching {
             val file = fileFor(profileId)
-            if (!file.isFile) return null
-            runCatching {
-                val root = Json.parseToJsonElement(file.readText(Charsets.UTF_8)).jsonObject
-                if (root["authGeneration"]?.jsonPrimitive?.longOrNull != expectedAuthGeneration) return null
-                val runtimeId = root["runtimeId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() }
-                if (expectedRuntimeId != null && runtimeId != expectedRuntimeId) return null
-                decodeSnapshot(root)
-            }.getOrNull()
-        }
+            val bytes = synchronized(lock) {
+                if (!file.isFile) return null
+                file.readText(Charsets.UTF_8)
+            }
+            val root = Json.parseToJsonElement(bytes).jsonObject
+            if (root["profileId"] != JsonPrimitive(profileId)) return null
+            if (root["authGeneration"]?.jsonPrimitive?.longOrNull != expectedAuthGeneration) return null
+            if (expectedRuntimeId != null && root["runtimeId"] != JsonPrimitive(expectedRuntimeId)) return null
+            decodeSnapshot(root)
+        }.getOrNull()
 
-    /** Writes only if [authGeneration] still matches [currentGeneration] under lock. */
+    /** Serialize off the shared lock. Recheck the generation at publication time. */
     fun writeIfCurrent(
         profileId: String,
         authGeneration: Long,
         currentGeneration: () -> Long,
         snapshot: InventorySnapshot
-    ): Boolean = synchronized(lock) {
-        if (authGeneration != currentGeneration()) return false
-        cacheDir.mkdirs()
-        val target = fileFor(profileId)
-        val tmp = File(cacheDir, "${target.name}.tmp")
+    ): Boolean {
+        if (!snapshot.complete || snapshot.profileId != profileId || authGeneration != currentGeneration()) return false
         val payload = encodeSnapshot(snapshot, authGeneration).toString()
-        tmp.writeText(payload, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(payload, Charsets.UTF_8)
-            tmp.delete()
+        return synchronized(lock) {
+            if (authGeneration != currentGeneration()) return false
+            cacheDir.mkdirs()
+            val target = fileFor(profileId)
+            val tmp = File(cacheDir, "${target.name}.tmp")
+            try {
+                tmp.writeText(payload, Charsets.UTF_8)
+                tmp.renameTo(target)
+            } finally {
+                tmp.delete()
+            }
         }
-        true
     }
 
     fun clear(profileId: String) {
@@ -101,6 +105,7 @@ class OrcaInventoryCache internal constructor(
                 addJsonObject {
                     put("id", w.id)
                     put("projectId", w.projectId.orEmpty())
+                    put("projectName", w.projectName.orEmpty())
                     put("name", w.name)
                     put("path", w.path)
                     put("branch", w.branch.orEmpty())
@@ -114,6 +119,7 @@ class OrcaInventoryCache internal constructor(
                 addJsonObject {
                     put("stableId", item.ref.stableId)
                     put("kind", item.ref.kind.name)
+                    put("agent", item.ref.agent.orEmpty())
                     put("handle", item.ref.handle.orEmpty())
                     put("incarnationId", item.ref.incarnationId.orEmpty())
                     put("ptyId", item.ref.ptyId.orEmpty())
@@ -122,7 +128,8 @@ class OrcaInventoryCache internal constructor(
                     put("workspaceId", item.ref.workspaceId.orEmpty())
                     put("execHostId", item.ref.executionHost?.id.orEmpty())
                     put("execLocal", item.ref.executionHost?.isLocalServer ?: true)
-                    put("title", item.title)
+                    // Automatic chat titles can contain prompt text.
+                    put("title", if (item.ref.kind == SessionKind.CHAT) item.ref.chatLabel() else item.title)
                     put("subtitle", item.subtitle.orEmpty())
                     put("state", item.state.name)
                     put("rawState", item.rawState.orEmpty())
@@ -141,6 +148,7 @@ class OrcaInventoryCache internal constructor(
             val w = el.jsonObject
             WorkspaceRef(
                 id = w.getValue("id").jsonPrimitive.content,
+                projectName = w["projectName"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() },
                 projectId = w["projectId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() },
                 name = w.getValue("name").jsonPrimitive.content,
                 path = w["path"]?.jsonPrimitive?.contentOrNull.orEmpty(),
@@ -154,6 +162,10 @@ class OrcaInventoryCache internal constructor(
         val wsById = workspaces.associateBy { it.id }
         val items = (j["items"] as? JsonArray).orEmpty().map { el ->
             val it = el.jsonObject
+            if (it["kind"] == JsonPrimitive(SessionKind.CHAT.name)) {
+                dev.mtmux.orca.ChatTarget(it.getValue("workspaceId").jsonPrimitive.content,
+                    it.getValue("agent").jsonPrimitive.content, it.getValue("stableId").jsonPrimitive.content)
+            }
             val wid = it["workspaceId"]?.jsonPrimitive?.contentOrNull?.takeIf { s -> s.isNotEmpty() }
             InventoryItem(
                 ref = SessionRef(
@@ -169,6 +181,8 @@ class OrcaInventoryCache internal constructor(
                         SessionKind.valueOf(it["kind"]?.jsonPrimitive?.contentOrNull ?: "TERMINAL")
                     }.getOrDefault(SessionKind.TERMINAL),
                     stableId = it.getValue("stableId").jsonPrimitive.content,
+                    agent = it["agent"]?.jsonPrimitive?.contentOrNull?.takeIf(String::isNotBlank),
+                    authGeneration = j.getValue("authGeneration").jsonPrimitive.long,
                     handle = it["handle"]?.jsonPrimitive?.contentOrNull?.takeIf { s -> s.isNotEmpty() },
                     incarnationId = it["incarnationId"]?.jsonPrimitive?.contentOrNull?.takeIf { s -> s.isNotEmpty() },
                     ptyId = it["ptyId"]?.jsonPrimitive?.contentOrNull?.takeIf { s -> s.isNotEmpty() },

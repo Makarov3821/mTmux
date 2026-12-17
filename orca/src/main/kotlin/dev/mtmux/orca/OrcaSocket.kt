@@ -52,6 +52,7 @@ internal class OrcaSocket(stream: SshStream, endpoint: URI) : Closeable {
     private val activity = AtomicLong(System.nanoTime())
     private val inboundBytes = AtomicLong()
     private val outboundBytes = AtomicLong()
+    fun activeWithin(seconds: Long) = System.nanoTime() - activity.get() < TimeUnit.SECONDS.toNanos(seconds)
     val received get() = inboundBytes.get()
     val transmitted get() = outboundBytes.get()
     @Volatile var pongs = 0
@@ -120,10 +121,17 @@ internal class OrcaSocket(stream: SshStream, endpoint: URI) : Closeable {
         outboundBytes.addAndGet(text.toByteArray().size.toLong())
     }
 
+    // The heartbeat owns liveness. A quiet PTY may not send a data frame for hours.
+    fun receiveStream(): Frame = unpack(inbox.take())
+
     fun receive(deadline: Long): Frame {
         val remaining = deadline - System.nanoTime()
         if (remaining <= 0) throw IOException("Orca reply timed out")
         val reply = inbox.poll(remaining, TimeUnit.NANOSECONDS) ?: throw IOException("Orca reply timed out")
+        return unpack(reply)
+    }
+
+    private fun unpack(reply: Frame): Frame {
         if (reply === end) throw checkNotNull(failure)
         queuedBytes.addAndGet(-reply.bytes.size)
         return reply
@@ -131,6 +139,9 @@ internal class OrcaSocket(stream: SshStream, endpoint: URI) : Closeable {
 
     override fun close() {
         heartbeat.shutdownNow()
+        if (failure == null) failure = IOException("Orca socket closed")
+        inbox.clear()
+        inbox.offer(end)
         try {
             client.close()
         } finally {

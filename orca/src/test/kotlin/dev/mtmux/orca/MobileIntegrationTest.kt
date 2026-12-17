@@ -61,7 +61,7 @@ class MobileIntegrationTest {
                 val revoke = ssh.exec("$cli pair revoke ${Tmux.quote(device.id)} --environment local --json")
                 assertEquals(0, revoke.status)
             }
-            val refused = assertFailsWith<IllegalStateException> {
+            val refused = assertFailsWith<OrcaAuthRejectedException> {
                 client.connected(device) { error("Revoked device connected") }
             }
             assertEquals("Orca device authentication rejected", refused.message)

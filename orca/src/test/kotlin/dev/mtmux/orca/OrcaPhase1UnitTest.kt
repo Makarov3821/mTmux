@@ -2,12 +2,56 @@ package dev.mtmux.orca
 
 import dev.mtmux.core.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.*
 import org.bouncycastle.crypto.params.Ed25519PrivateKeyParameters
 import java.security.SecureRandom
 import java.util.Base64
 import kotlin.test.*
 
 class OrcaPhase1UnitTest {
+    @Test fun truncatedListExpandsAndIncompleteResponsesAreNotAuthoritative() {
+        val requested = mutableListOf<Int>()
+        val response = OrcaInventory.listAll("terminals") { limit ->
+            requested += limit
+            buildJsonObject {
+                put("totalCount", 201)
+                put("truncated", limit < 201)
+                putJsonArray("terminals") { repeat(minOf(limit, 201)) { add(it) } }
+            }
+        }
+        assertEquals(listOf(200, 400), requested)
+        assertEquals(201, response.getValue("terminals").jsonArray.size)
+        assertTrue(OrcaInventory.complete(response, "terminals"))
+        assertFalse(OrcaInventory.complete(null, "agents"))
+        assertFalse(OrcaInventory.complete(json("""{"agents":[],"totalCount":10}"""), "agents"))
+        assertFalse(OrcaInventory.complete(json("""{"agents":[],"hostScope":{"omittedHostIds":["other"]}}"""), "agents"))
+        val limited = OrcaInventory.listAll("agents") { json("""{"agents":[],"truncated":true}""") }
+        assertFalse(OrcaInventory.complete(limited, "agents"))
+    }
+
+    @Test fun workspaceProjectMembershipFollowsRepoIdEvenForDuplicateNames() {
+        val worktrees = json("""{"worktrees":[
+            {"id":"ws1","repoId":"repo1","displayName":"main"},
+            {"id":"ws2","repoId":"repo2","displayName":"main"}]}""")
+        val projects = json("""{"projects":[
+            {"id":"p1","displayName":"alpha","sourceRepoIds":["repo1"]},
+            {"id":"p2","displayName":"beta","sourceRepoIds":["repo2"]}]}""")
+        val result = OrcaInventory.parseWorkspaces(worktrees, projects, json("{}"), "rt")
+        assertEquals(listOf("p1" to "alpha", "p2" to "beta"), result.map { it.projectId to it.projectName })
+    }
+
+    @Test fun onlyUnambiguousAgentPaneKeysBindToTerminals() {
+        val agents = json("""{"agents":[{"paneKey":"tab:one","state":"running"},{"paneKey":"tab:two","status":"needs_approval"}]}""")
+        val terminals = buildJsonArray {
+            add(json("""{"tabId":"tab","leafId":"one","handle":"a"}"""))
+            add(json("""{"tabId":"tab","leafId":"two","handle":"b"}"""))
+            add(json("""{"tabId":"tab","leafId":"two","handle":"c"}"""))
+        }
+        val states = OrcaInventory.parseStates(null, agents, terminals)
+        assertEquals(setOf("a"), states.keys)
+        assertEquals(AgentState.RUNNING, states.getValue("a").first)
+    }
+
     @Test fun parseRuntimeTransportsDistinguishesLoopbackFromWideBind() {
         val loopbackJson = """{"transports":[{"kind":"unix","endpoint":"/tmp/a.sock"},{"kind":"websocket","endpoint":"ws://127.0.0.1:27851"}]}"""
         assertEquals(27851 to true, OrcaDiscovery.parseRuntimeTransports(loopbackJson))

@@ -352,6 +352,23 @@ try {
   const reportOutput='batch)，可以查看处理报告 (2nd/tackle-1/\r\nbatch/reports/index.html)。';
   await assertLinkTap(reportOutput,report,1,30);
   await assertLinkTap(reportOutput,report,2,8);
+  await page.setViewportSize({width:412,height:500});
+  await page.evaluate(()=>{
+    setConnection('fixed');
+    setFixedGeometry(120,40);
+    receiveSnapshot(btoa('A'.repeat(120)+'\x1b[6n'),'snap','fixed');
+  });
+  await page.waitForFunction(()=>events.some(e=>e[0]==='ack' && e[1]==='snap'));
+  assert.equal(await page.evaluate(()=>events.some(e=>e[0]==='input' && e[1]==='fixed')),false);
+  for (const [x, to] of [[375,110],[375,20],[20,375],[20,375]]) {
+    await touch('touchstart',x,120); await touch('touchmove',to,120); await touch('touchend',to,120);
+    assert.deepEqual(await page.evaluate(()=>[terminal.cols,terminal.rows,
+      ...[10,210,400].map(pos=>!!document.elementFromPoint(pos,120)?.closest('#terminal'))]),[120,40,true,true,true]);
+    if (to===110) assert.equal(await page.evaluate(()=>screen.getBoundingClientRect().left),-265);
+    if (to===20) await assertLinkTap(' '.repeat(103)+'right.md','right.md',1,107);
+  }
+  assert.equal(await page.evaluate(()=>screen.getBoundingClientRect().left),0);
+  await page.evaluate(()=>setFixedGeometry(0,0));
   assert.deepEqual(errors, []);
   console.log('PASS: bundled xterm page, native bridge callbacks, UTF-8, paste preview protocol, stale/offline tokens, bracketed paste, resize, touch wheel/click and binary mouse protocols');
 } finally {

@@ -17,6 +17,7 @@ printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 | --- | --- |
 | `app/` | Compose 页面、输入、终端 WebView、预览与服务器配置 |
 | `core/` | SSH、tmux 命令和解析、主机信任、连接复用与 SFTP |
+| `orca/` | SSH 回环通道上的 Orca Mobile 配对、加密、清单、终端流和原生对话 |
 | `web/` | xterm.js 桥接、文档渲染与浏览器测试源码 |
 | `voice/` | X-ASR 语音模型安装、录音与推理接入 |
 | `scripts/` | 固定资源下载、测试夹具、APK 校验及发布说明生成 |
@@ -56,6 +57,8 @@ npm --prefix web ci --ignore-scripts
 npm --prefix web test
 npm --prefix web run bundle
 ```
+
+构建时使用 esbuild-wasm 将 xterm 和终端脚本转换为 WebView 69 可解析的语法。生成文件和源文件的格式可能不同。兼容脚本仅加载在本地终端及宽表页面。
 
 生成目录是 `app/src/main/assets/terminal/` 和 `app/src/main/assets/preview/`，与 web 源码一同提交。浏览器回归需要桌面 Chromium／Chrome，可通过 `CHROME_BIN` 指定：
 

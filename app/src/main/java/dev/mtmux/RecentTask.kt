@@ -9,7 +9,7 @@ data class TaskConnection(val profile: ServerProfile, val task: RecentTask?) {
         val base = profile.id == current.id && profile.host == current.host &&
             profile.port == current.port && profile.user == current.user &&
             profile.routeContext() == current.routeContext()
-        return if (task?.isOrca == true) base else base && profile.path == current.path
+        return if (task?.isOrca == true) base && current.enableOrca else base && profile.path == current.path && (task?.identity == null || current.enableTmux)
     }
 }
 
@@ -19,20 +19,23 @@ data class RecentTask(
     val hostKey: String, val identity: String?, val sessionName: String, val windowName: String,
     val usedAt: Long = System.currentTimeMillis(), val route: String = "",
     val backend: String = "tmux", val orcaRuntimeId: String = "", val orcaHandle: String = "",
-    val orcaIncarnationId: String = "", val orcaWorktreePath: String = ""
+    val orcaIncarnationId: String = "", val orcaWorktreePath: String = "", val orcaGeneration: Long = 0L,
+    val orcaWorkspaceId: String = "", val orcaAgent: String = ""
 ) {
-    val isOrca: Boolean get() = backend == "orca" && orcaHandle.isNotEmpty()
+    val isChat: Boolean get() = backend == "orca-chat"
+    val isOrca: Boolean get() = isChat || backend == "orca" && orcaHandle.isNotEmpty()
     val binding: PaneBinding? get() = if (isOrca) null else identity?.let { PaneBinding.parse(it.split(':')[2], it) }
     fun matches(profile: ServerProfile): Boolean {
         val base = profileId == profile.id && host == profile.host && port == profile.port &&
             user == profile.user && route == profile.routeContext()
-        return if (isOrca) base else base && path == profile.path
+        return if (isOrca) base && profile.enableOrca else base && path == profile.path && (identity == null || profile.enableTmux)
     }
     fun encode(): String = JSONObject().put("profile", profileId).put("host", host).put("port", port)
         .put("user", user).put("path", path).put("hostKey", hostKey).put("identity", identity ?: "")
         .put("sessionName", sessionName).put("windowName", windowName).put("usedAt", usedAt).put("route", route)
         .put("backend", backend).put("orcaRuntimeId", orcaRuntimeId).put("orcaHandle", orcaHandle)
-        .put("orcaIncarnationId", orcaIncarnationId).put("orcaWorktreePath", orcaWorktreePath).toString()
+        .put("orcaIncarnationId", orcaIncarnationId).put("orcaWorktreePath", orcaWorktreePath).put("orcaGeneration", orcaGeneration)
+        .put("orcaWorkspaceId", orcaWorkspaceId).put("orcaAgent", orcaAgent).toString()
     companion object {
         fun decode(text: String): RecentTask {
             val j = JSONObject(text)
@@ -52,8 +55,17 @@ data class RecentTask(
                 orcaRuntimeId = j.optString("orcaRuntimeId", ""),
                 orcaHandle = j.optString("orcaHandle", ""),
                 orcaIncarnationId = j.optString("orcaIncarnationId", ""),
-                orcaWorktreePath = j.optString("orcaWorktreePath", "")
-            ).also { it.binding }
+                orcaWorktreePath = j.optString("orcaWorktreePath", ""),
+                orcaGeneration = j.optLong("orcaGeneration", 0L),
+                orcaWorkspaceId = j.optString("orcaWorkspaceId", ""),
+                orcaAgent = j.optString("orcaAgent", "")
+            ).also {
+                if (it.isChat) {
+                    require(it.orcaGeneration > 0 && it.orcaRuntimeId.isNotBlank())
+                    it.chatKey() // Validate even when restoring a stale or malformed local record.
+                }
+                it.binding
+            }
         }
     }
 }

@@ -58,7 +58,9 @@ internal fun OrcaNewTerminalDialog(
                 runCatching {
                     val record = authStore.record(profile.id)
                         ?: throw IllegalStateException("Orca not paired")
-                    val device = authStore.loadDevice(profile.id)
+                    check(profile.enableOrca && !record.revoked &&
+                        record.verifiedRouteRevision == store.orcaTargetRevision(profile))
+                    val device = authStore.loadDevice(profile.id, record.authGeneration)
                         ?: throw IllegalStateException("Orca key missing")
                     val connKey = store.connectionRevision(profile)
                     val pooled = warmConnections.take(connKey)
@@ -70,6 +72,7 @@ internal fun OrcaNewTerminalDialog(
                     try {
                         if (pooled != null) ssh.reportReuse()
                         else ssh.connect(store.login(profile))
+                        check(authStore.generation(profile.id) == record.authGeneration)
                         created = OrcaLiveTerminal.createTerminal(
                             ssh = ssh,
                             port = record.port,
@@ -80,14 +83,16 @@ internal fun OrcaNewTerminalDialog(
                             title = trimmed
                         )
                         keep = ssh.isReusable() && store.connectionRevision(profile) == connKey
-                        created to record.runtimeId
+                        created to record
                     } finally {
                         if (keep) warmConnections.put(connKey, ssh) else ssh.close()
                     }
                 }
             }
             busy = false
-            result.onSuccess { (created, runtimeId) ->
+            result.onSuccess { (created, record) ->
+                if (authStore.generation(profile.id) != record.authGeneration) return@onSuccess
+                val runtimeId = record.runtimeId
                 val item = InventoryItem(
                     ref = SessionRef(
                         backend = BackendKind.ORCA,

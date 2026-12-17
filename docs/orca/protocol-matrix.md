@@ -1,6 +1,6 @@
 # Orca Mobile 协议兼容矩阵（G0 实测）
 
-- 验证日期：2026-12-15
+- 传输及原始探针记录于 2026-12-15。2026-12-17 依照 [Phase 3 实测](../testing/orca-phase3-validation.md)更新结构化会话结论。
 - 客户端身份：`mobile` scope（Ed25519 设备密钥 + E2EE v2 + AES-256-GCM，经 SSH `direct-tcpip` 直连远端 `127.0.0.1`）
 - 实测独立无头服务端版本：
   - **Orca 1.4.300**（`4599350580d7208ee13806f40d7f7c573b025147`，`protocolVersion = 3`，服务端声明 `447` 项 capability，终端宿主 `daemon-v73`）
@@ -56,10 +56,14 @@
 
 | 方法 | 1.4.300 | 1.4.309 | 服务端声明 / 权限允许 / 真实执行 | 备注与 G3/G4 限制 |
 | --- | --- | --- | --- | --- |
-| `agentSession.agents` | `ok` | `ok` | 是 / 是 / 是（依赖客户端能力） | **必须**在 `e2ee_auth` 声明结构化 `clientCapabilities`（如 `agent-session.structured.v1`、`agent-session.registered-agents.v1`），否则返回 `runtime_error`；声明后返回 Agent 能力列表 |
-| `nativeChat.readSession` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ agent, sessionId }` |
-| `agentSession.history` | 校验通过（需有效会话） | 校验通过（需有效会话） | 是 / 是 / 需真实会话 | 入参需 `direction: "tail"|"before"|"after"`；不存在的 session 返回 `agent_session_identity_required` |
-| `agentSession.createSupport` | `runtime_error` | `runtime_error` | 是 / 是 / **无头受限** | 独立无头 `orcad` 返回 `structured_agent_session_unsupported`；列为 **G3 阻碍/核查项** |
+| `agentSession.agents` | `ok` | `ok` | 是 / 是 / 是 | 声明 `agent-session.structured.v1` 后可查。注册 Agent 的能力名为 `agent-session.structured.registered-agents.v1` |
+| `nativeChat.readSession` | `notFound` | `notFound` | 是 / 是 / 仅测不存在的 ID | RPC 成功但结果为 `notFound=true`。原探针没有读到真实 transcript |
+| `agentSession.history`、`subscribe` | 通过 | 通过 | 是 / 是 / 是 | 真实会话的 tail、before、after、snapshot、batch。不存在的会话返回 `agent_session_identity_required` |
+| `agentSession.create` | 通过 | 通过 | 是 / 是 / 是 | Codex 与 OpenCode。创建失败也可能留下会话记录 |
+| `agentSession.send`、`sendRecorded`、`cancel` | 通过 | 通过 | 是 / 是 / 是 | 同 ID 去重、回执丢失核对、忙时排队、停止和原会话续发。排队中已可查询到记录 |
+| `agentSession.currentRequests`、`respondToApproval` | 通过 | 通过 | 是 / 是 / 是 | Codex 和 OpenCode 的单次允许及停止或拒绝，双设备核对最终决定 |
+| `agentSession.respondToQuestion` | Codex 通过 | Codex 通过 | 是 / 是 / 是 | 选项、自由文本与不同答案竞争。OpenCode 未测 |
+| `agentSession.createSupport` | 按环境 | 按环境 | 是 / 是 / 是 | 原探针缺少 `agent-session.structured.client-launch-mode.v1`，两版都返回 `structured_agent_session_unsupported`。补充后本轮 Codex 与 OpenCode 返回支持。仅查询支持不能证明可启动 |
 | `files.readDir` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree, relativePath }` |
 | `files.resolveTerminalPath` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree, pathText, terminal }` |
 | `files.readPreview` | `ok` | `ok` | 是 / 是 / 是 | 入参 `{ worktree, relativePath }` |

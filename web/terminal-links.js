@@ -8,7 +8,8 @@
   function candidates(text) {
     const result=[];
     const pattern=/https?:\/\/[^\s<>"`]+|file:\/\/[^\s<>"`]+|(?:"([^"\r\n]+\.(?:md|markdown|html?|png|jpe?g|webp|svg)(?::\d+(?::\d+)?)?)"|'([^'\r\n]+\.(?:md|markdown|html?|png|jpe?g|webp|svg)(?::\d+(?::\d+)?)?)')|(?:\/?(?:[\p{L}\p{N}_~.@$()+-]+\/)*[\p{L}\p{N}_@.$()+-]+\.(?:md|markdown|html?|png|jpe?g|webp|svg)(?::\d+(?::\d+)?)?)/giu;
-    for (const match of text.matchAll(pattern)) {
+    let match;
+    while ((match = pattern.exec(text)) !== null) {
       let value=match[1] || match[2] || match[0];
       const quoted=!!(match[1] || match[2]);
       const wrapper=quoted ? 0 : leadingWrapper(value);
@@ -59,7 +60,7 @@
   function linksForRow(terminal,y) {
       const buffer=terminal.buffer.active,groups=[];
       for(let row=Math.max(0,y-9);row<Math.min(buffer.length,y+8);row++) {
-        const next=readRow(terminal,row),group=groups.at(-1);
+        const next=readRow(terminal,row),group=groups[groups.length-1];
         const hard=group && !next.wrapped ? continuation(group,next,terminal.cols) : null;
         if(group && (next.wrapped || hard) && group.text.length+next.text.length<=8192) {
           const left=hard?.left ?? group.text.length,indent=hard?.indent ?? 0;

@@ -98,13 +98,128 @@ private fun Ed25519PrivateKeyParameters.prove(purpose: String, hash: ByteArray):
     return signer.generateSignature().base64()
 }
 
+internal fun rpcResult(runtimeId: String, reply: JsonObject, id: String, method: String): JsonElement {
+    check(reply["id"] == JsonPrimitive(id)) { "Unexpected Orca reply ID" }
+    if (reply["ok"] != JsonPrimitive(true)) {
+        val error = reply["error"] as? JsonObject
+        val code = (error?.get("code") as? JsonPrimitive)?.contentOrNull ?: "unknown"
+        val reason = (error?.get("message") as? JsonPrimitive)?.contentOrNull ?: ""
+        throw RpcRejectedException(method, code, reason)
+    }
+    check(reply.getValue("_meta").jsonObject["runtimeId"] == JsonPrimitive(runtimeId)) {
+        "Orca runtime changed"
+    }
+    return reply.getValue("result")
+}
+
+internal fun readParts(handle: JsonObject, call: (String, JsonObject) -> JsonElement): JsonObject {
+    val length = handle.getValue("length").jsonPrimitive.int
+    require(length in 1..(64 * 1024 * 1024))
+    val replyId = handle.getValue("replyId").jsonPrimitive.content
+    val text = StringBuilder()
+    var bytes = 0
+    var count = 0
+    while (text.length < length) {
+        check(++count <= 66)
+        val part = call("rpc.readStagedReply", buildJsonObject {
+            put("replyId", replyId)
+            put("offset", text.length)
+        }).jsonObject.getValue("text").jsonPrimitive.content
+        bytes += part.toByteArray().size
+        require(part.isNotEmpty() && bytes <= 64 * 1024 * 1024 && text.length + part.length <= length)
+        text.append(part)
+    }
+    return json(text.toString())
+}
+
+
+internal fun decryptOrcaFrame(cipher: MobileEncryption, frame: OrcaSocket.Frame, onCompressed: () -> Unit = {}): OrcaSocket.Frame {
+    if (!frame.binary) return OrcaSocket.Frame(cipher.open(Base64.getDecoder().decode(frame.bytes)), false)
+    val bytes = cipher.open(frame.bytes, binary = true)
+    if (bytes.firstOrNull()?.toInt() == 0x7a) onCompressed()
+    return inflateOrcaFrame(bytes)
+}
+
+internal fun authenticate(
+    socket: OrcaSocket, handshake: MobileHandshake, token: String?, device: MobileDevice?,
+    extraCapabilities: List<String> = emptyList()
+): MobileEncryption {
+    socket.connect()
+    socket.send(handshake.hello.toString())
+    val ready = socket.receive(deadline())
+    check(!ready.binary)
+    val cipher = handshake.finish(json(ready.bytes.decodeToString(throwOnInvalidSequence = true)))
+    val auth = buildJsonObject {
+        put("type", "e2ee_auth")
+        put("v", 2)
+        put("transcriptHashB64", cipher.transcript.base64())
+        if (device != null) {
+            put("deviceId", device.id)
+            put("deviceProofB64", device.key.prove("auth", cipher.transcript))
+            putJsonArray("clientCapabilities") {
+                add("transport.compressed-frames.v1")
+                add("rpc.staged-reply.v1")
+                extraCapabilities.forEach { add(it) }
+            }
+        } else put("deviceToken", checkNotNull(token))
+    }
+    socket.send(cipher.seal(auth.toString().toByteArray()).base64())
+    val frame = decryptOrcaFrame(cipher, socket.receive(deadline()))
+    check(!frame.binary)
+    val reply = json(frame.bytes.decodeToString(throwOnInvalidSequence = true))
+    if (reply != buildJsonObject {
+            put("type", "e2ee_authenticated")
+            put("v", 2)
+            put("transcriptHashB64", cipher.transcript.base64())
+        }) {
+        val error = reply["error"] as? JsonObject
+        if (reply["type"] == JsonPrimitive("e2ee_error") &&
+            error?.get("code") == JsonPrimitive("device_revoked") && device != null &&
+            (error["deviceId"] == null || error["deviceId"] == JsonPrimitive(device.id))) {
+            throw OrcaAuthRejectedException()
+        }
+        // A registry outage, invalid invitation or protocol mismatch must not erase a stored key.
+        throw IllegalStateException("Orca authentication could not be verified")
+    }
+    return cipher
+}
+
 /** Single-flight Mobile RPC for independent, pinned loopback servers. */
 class MobileClient(private val ssh: SshClient, private val port: Int, private val runtimeId: String) {
     init { require(port in 1..65535 && runtimeId.isNotBlank()) }
 
+    companion object {
+        /** Manual invitation with an explicit SSH loopback port, even without a remote CLI. */
+        fun inspectInvitation(ssh: SshClient, port: Int, offer: MobileOffer): Pair<String, String> {
+            return ssh.openLoopback(port).use { stream ->
+                OrcaSocket(stream, URI("ws://127.0.0.1:$port")).use { socket ->
+                    val cipher = authenticate(socket, MobileHandshake(offer.server), offer.token, null)
+                    val id = UUID.randomUUID().toString()
+                    val request = buildJsonObject {
+                        put("id", id)
+                        put("deviceToken", offer.token)
+                        put("method", "status.get")
+                        putJsonObject("params") {}
+                    }
+                    socket.send(cipher.seal(request.toString().toByteArray()).base64())
+                    val frame = decryptOrcaFrame(cipher, socket.receive(deadline()))
+                    check(!frame.binary)
+                    val reply = json(frame.bytes.decodeToString(throwOnInvalidSequence = true))
+                    val runtime = reply.getValue("_meta").jsonObject.getValue("runtimeId").jsonPrimitive.content
+                    require(runtime.isNotBlank())
+                    val status = rpcResult(runtime, reply, id, "status.get").jsonObject
+                    OrcaInventory.checkProtocol(status)
+                    runtime to status.getValue("appVersion").jsonPrimitive.content
+                }
+            }
+        }
+    }
+
     fun register(offer: MobileOffer): MobileDevice {
         val key = Ed25519PrivateKeyParameters(SecureRandom())
         return session(offer.server, offer.token, null) { rpc ->
+            // Verify the encrypted peer's runtime before registering any device.
+            OrcaInventory.checkProtocol(rpc.call("status.get").jsonObject)
             val registered = rpc.call("pairing.registerDeviceKey", buildJsonObject {
                 put("devicePublicKeyB64", key.generatePublicKey().encoded.base64())
                 put("deviceProofB64", key.prove("register", rpc.hash))
@@ -132,33 +247,8 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
         val endpoint = URI("ws://127.0.0.1:$port")
         return ssh.openLoopback(port).use { stream ->
             OrcaSocket(stream, endpoint).use { socket ->
-                socket.connect()
-                socket.send(handshake.hello.toString())
-                val ready = socket.receive(deadline())
-                check(!ready.binary)
-                val cipher = handshake.finish(json(ready.bytes.decodeToString(throwOnInvalidSequence = true)))
+                val cipher = authenticate(socket, handshake, token, device, extraCapabilities)
                 val rpc = Rpc(socket, cipher, token, runtimeId, device?.id)
-                val reply = rpc.exchange(buildJsonObject {
-                    put("type", "e2ee_auth")
-                    put("v", 2)
-                    put("transcriptHashB64", rpc.hash.base64())
-                    if (device != null) {
-                        put("deviceId", device.id)
-                        put("deviceProofB64", device.key.prove("auth", rpc.hash))
-                        putJsonArray("clientCapabilities") {
-                            add("transport.compressed-frames.v1")
-                            add("rpc.staged-reply.v1")
-                            extraCapabilities.forEach { add(it) }
-                        }
-                    } else put("deviceToken", checkNotNull(token))
-                })
-                if (reply != buildJsonObject {
-                        put("type", "e2ee_authenticated")
-                        put("v", 2)
-                        put("transcriptHashB64", rpc.hash.base64())
-                    }) {
-                    throw OrcaAuthRejectedException()
-                }
                 operation(rpc)
             }
         }
@@ -184,18 +274,8 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
         private val pending = ArrayDeque<JsonObject>()
         private var buffered = 0
 
-        internal fun exchange(message: JsonObject): JsonObject {
-            socket.send(cipher.seal(message.toString().toByteArray()).base64())
-            return checkNotNull(receive(deadline()))
-        }
-
         private fun receive(deadline: Long): JsonObject? {
-            val response = socket.receive(deadline)
-            val message = if (response.binary) {
-                val bytes = cipher.open(response.bytes, binary = true)
-                if (bytes.firstOrNull()?.toInt() == 0x7a) compressedFrames++
-                inflateOrcaFrame(bytes)
-            } else OrcaSocket.Frame(cipher.open(Base64.getDecoder().decode(response.bytes)), false)
+            val message = decryptOrcaFrame(cipher, socket.receive(deadline)) { compressedFrames++ }
             if (message.binary) {
                 check(subscription != null)
                 terminal.accept(message.bytes)?.let(::enqueue)
@@ -212,7 +292,7 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
         }
 
         private fun acceptStream(reply: JsonObject) {
-            val event = result(reply, checkNotNull(subscription), "terminal.subscribe").jsonObject
+            val event = rpcResult(runtimeId, reply, checkNotNull(subscription), "terminal.subscribe").jsonObject
             if (event["type"] == JsonPrimitive("subscribed")) {
                 terminal.bind(event.getValue("streamId").jsonPrimitive.long)
                 if (event["outputAck"] == JsonPrimitive(true)) credit = event.getValue("streamToken").jsonPrimitive.content
@@ -232,40 +312,6 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
             return id
         }
 
-        private fun result(reply: JsonObject, id: String, method: String): JsonElement {
-            check(reply["id"] == JsonPrimitive(id)) { "Unexpected Orca reply ID" }
-            if (reply["ok"] != JsonPrimitive(true)) {
-                val error = reply["error"] as? JsonObject
-                val code = (error?.get("code") as? JsonPrimitive)?.contentOrNull ?: "unknown"
-                val reason = (error?.get("message") as? JsonPrimitive)?.contentOrNull ?: ""
-                throw RpcRejectedException(method, code, reason)
-            }
-            check(reply.getValue("_meta").jsonObject["runtimeId"] == JsonPrimitive(runtimeId)) {
-                "Orca runtime changed"
-            }
-            return reply.getValue("result")
-        }
-
-        private fun readParts(handle: JsonObject): JsonObject {
-            val length = handle.getValue("length").jsonPrimitive.int
-            require(length in 1..(64 * 1024 * 1024))
-            val replyId = handle.getValue("replyId").jsonPrimitive.content
-            val text = StringBuilder()
-            var bytes = 0
-            var count = 0
-            while (text.length < length) {
-                check(++count <= 66)
-                val part = call("rpc.readStagedReply", buildJsonObject {
-                    put("replyId", replyId)
-                    put("offset", text.length)
-                }).jsonObject.getValue("text").jsonPrimitive.content
-                bytes += part.toByteArray().size
-                require(part.isNotEmpty() && bytes <= 64 * 1024 * 1024 && text.length + part.length <= length)
-                text.append(part)
-            }
-            return json(text.toString())
-        }
-
         @Synchronized fun call(method: String, params: JsonObject = JsonObject(emptyMap())): JsonElement {
             val id = send(method, params)
             val until = deadline()
@@ -276,11 +322,30 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
                     val error = reply["error"] as? JsonObject
                     if (reply["id"] == JsonPrimitive(id) && method != "rpc.readStagedReply" &&
                         error?.get("code") == JsonPrimitive("reply_staged")) {
-                        return result(readParts(error.getValue("data").jsonObject), id, method)
+                        return rpcResult(runtimeId, readParts(error.getValue("data").jsonObject, ::call), id, method)
                     }
-                    return result(reply, id, method)
+                    return rpcResult(runtimeId, reply, id, method)
                 }
                 acceptStream(reply)
+            }
+        }
+
+        // This RPC owns a dedicated channel. Closing it unsubscribes without ending the chat.
+        internal fun followChat(sessionId: String, consume: (JsonObject) -> Unit) {
+            val method = "agentSession.subscribe"
+            val id = send(method, buildJsonObject { put("sessionId", sessionId) })
+            var first = true
+            val until = deadline()
+            while (true) {
+                val frame = decryptOrcaFrame(cipher, if (first) socket.receive(until) else socket.receiveStream())
+                check(!frame.binary)
+                val reply = json(frame.bytes.decodeToString(throwOnInvalidSequence = true))
+                if (reply["_keepalive"] == JsonPrimitive(true)) continue
+                val event = rpcResult(runtimeId, reply, id, method).jsonObject
+                check(event["sessionId"] == JsonPrimitive(sessionId))
+                if (first) check(event["type"] == JsonPrimitive("snapshot"))
+                first = false
+                consume(event)
             }
         }
 

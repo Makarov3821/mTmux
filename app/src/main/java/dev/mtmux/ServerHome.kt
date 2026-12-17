@@ -41,7 +41,14 @@ import kotlinx.coroutines.sync.withPermit
 private data class HomeRow(val snapshot: ServerSnapshot? = null, val refreshing: Boolean = false,
                            val progress: UiText = uiText(R.string.home_refreshing), val error: UiText? = null, val challenge: HostKeyChallenge? = null)
 private data class OrcaRow(val snapshot: InventorySnapshot? = null, val state: BackendConnectionState = BackendConnectionState.DISABLED,
-                           val refreshing: Boolean = false, val error: UiText? = null, val identityConflict: Boolean = false)
+                           val refreshing: Boolean = false, val error: UiText? = null, val identityConflict: Boolean = false, val canCreate: Boolean = false, val canAttach: Boolean = true)
+private fun OrcaRow.isFresh(now: Long) = state == BackendConnectionState.READY && error == null &&
+    snapshot != null && !AutomaticRefreshPolicy.intervalElapsed(snapshot.updatedAt, maxOf(now, snapshot.updatedAt))
+
+private fun InventoryItem.matchesOrcaSearch(query: String): Boolean =
+    listOfNotNull(title, subtitle, ref.agent, workspace?.name, workspace?.projectName, workspace?.branch)
+        .any { it.contains(query, ignoreCase = true) }
+
 private data class PendingHomeRefresh(val profile: ServerProfile, val automatic: Boolean, val verifyFingerprint: Boolean, val forceInterval: Boolean)
 
 private class HomeRefresh {
@@ -55,6 +62,7 @@ private class HomeRefresh {
 @Composable fun ServerHome(warmConnections: WarmConnectionPool<SshClient>, openSettings: Boolean = false, privacyDisplay: Boolean, onPrivacyDisplay: (Boolean) -> Unit, refreshOnEntry: Boolean, refreshProfileOnEntry: String? = null, onEntryHandled: () -> Unit, onOpen: (ServerProfile, RecentTask?, SshClient?) -> Unit,
                           onPreferences: (Int,Float,Boolean) -> Unit,
                           appearance: AppAppearance, onAppearance: (AppAppearance) -> Unit, palette: AppPalette, onPalette: (AppPalette) -> Unit,
+                          onOrcaCleared: (String) -> Unit = {},
                           onOpenOrca: (ServerProfile, InventoryItem) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
     val privacySettings = remember { PrivacyDisplay(context) }
@@ -92,7 +100,7 @@ private class HomeRefresh {
     val orcaLimit = remember { Semaphore(3) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val pendingRefreshes = remember { linkedMapOf<String, PendingHomeRefresh>() }
-    val clients = remember { mutableSetOf<SshClient>() }
+    val clients = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<SshClient>() }
     val jobs = remember { mutableMapOf<String, Job>() }
     val orcaJobs = remember { mutableMapOf<String, Job>() }
     val revisions = remember { mutableMapOf<String, Int>() }
@@ -128,21 +136,21 @@ private class HomeRefresh {
             orcaRows.remove(profile.id)
             return
         }
-        val routeRev = store.sshRouteRevision(profile)
+        val routeRev = store.orcaTargetRevision(profile)
         val record = orcaAuth.record(profile.id)
         val authGen = orcaAuth.generation(profile.id)
-        val cached = record?.let { orcaCache.read(profile.id, authGen, it.runtimeId) }
+        val cached = orcaRows[profile.id]?.snapshot
         val localConflicts = orcaAuth.conflictingProfiles(profile.id)
         if (record == null) {
             orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
             return
         }
         if (record.revoked) {
-            orcaRows[profile.id] = OrcaRow(cached, BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked), identityConflict = localConflicts.isNotEmpty())
+            orcaRows[profile.id] = OrcaRow(null, BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked), identityConflict = localConflicts.isNotEmpty())
             return
         }
         if (record.verifiedRouteRevision != routeRev) {
-            orcaRows[profile.id] = OrcaRow(cached, BackendConnectionState.PAIRING_REQUIRED, error = uiText(R.string.orca_route_changed), identityConflict = localConflicts.isNotEmpty())
+            orcaRows[profile.id] = OrcaRow(null, BackendConnectionState.PAIRING_REQUIRED, error = uiText(R.string.orca_route_changed), identityConflict = localConflicts.isNotEmpty())
             return
         }
         if (orcaRows[profile.id]?.state == BackendConnectionState.IDLE_STOPPED && automatic && !forceInterval) return
@@ -156,10 +164,10 @@ private class HomeRefresh {
         val rev = (orcaRevisions[profile.id] ?: 0) + 1
         orcaRevisions[profile.id] = rev
         orcaRows[profile.id] = OrcaRow(orcaRows[profile.id]?.snapshot ?: cached, BackendConnectionState.SYNCING, refreshing = true, identityConflict = localConflicts.isNotEmpty())
-        orcaJobs[profile.id] = scope.launch {
+        orcaJobs[profile.id] = scope.launch(Dispatchers.Main.immediate) {
             orcaLimit.withPermit {
                 val connectionKey = store.connectionRevision(profile)
-                val device = runCatching { withContext(Dispatchers.IO) { orcaAuth.loadDevice(profile.id) } }.getOrNull()
+                val device = runCatching { withContext(Dispatchers.IO) { orcaAuth.loadDevice(profile.id, authGen) } }.getOrNull()
                 if (device == null) {
                     if (orcaRevisions[profile.id] == rev) {
                         orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
@@ -182,6 +190,7 @@ private class HomeRefresh {
                             })
                             clients.add(client)
                             try {
+                                currentCoroutineContext().ensureActive()
                                 if (pooled != null) client.reportReuse()
                                 else client.connect(store.login(profile))
                                 client
@@ -194,12 +203,12 @@ private class HomeRefresh {
                     },
                     releaseSsh = { ssh, reusable ->
                         withContext(NonCancellable + Dispatchers.IO) {
-                            if (reusable && store.connectionRevision(profile) == connectionKey) {
+                            clients.remove(ssh)
+                            if (reusable && store.all().any { it.id == profile.id && store.connectionRevision(it) == connectionKey }) {
                                 warmConnections.put(connectionKey, ssh)
                             } else {
                                 ssh.close()
                             }
-                            clients.remove(ssh)
                         }
                     }
                 )
@@ -218,11 +227,23 @@ private class HomeRefresh {
                     }
                     if (snap != null) {
                         val conflict = snap.identityConflict || orcaAuth.conflictingProfiles(profile.id).isNotEmpty()
-                        val stamped = snap.copy(identityConflict = conflict)
-                        withContext(Dispatchers.IO) {
-                            orcaCache.writeIfCurrent(profile.id, authGen, { orcaAuth.generation(profile.id) }, stamped)
+                        val prior = orcaRows[profile.id]?.snapshot
+                        val stamped = snap.copy(identityConflict = conflict,
+                            items = snap.items.map { it.copy(ref = it.ref.copy(authGeneration = authGen)) })
+                        if (snap.complete) {
+                            withContext(Dispatchers.IO) {
+                                runCatching { orcaCache.writeIfCurrent(profile.id, authGen, { orcaAuth.generation(profile.id) }, stamped) }
+                            }
                         }
-                        orcaRows[profile.id] = OrcaRow(stamped, BackendConnectionState.READY, refreshing = false, identityConflict = conflict)
+                        if (orcaRevisions[profile.id] != rev || orcaAuth.generation(profile.id) != authGen) return@withPermit
+                        val handles = stamped.items.mapTo(hashSetOf()) { it.ref.kind to (it.ref.handle ?: it.ref.stableId) }
+                        val visible = if (snap.complete || prior == null) stamped else stamped.copy(
+                            items = stamped.items + prior.items.filterNot { old ->
+                                (old.ref.kind to (old.ref.handle ?: old.ref.stableId)) in handles
+                            }.map { it.copy(state = AgentState.UNKNOWN, writable = false) }
+                        )
+                        orcaRows[profile.id] = OrcaRow(visible, BackendConnectionState.READY, identityConflict = conflict,
+                            canCreate = backend.capabilities.value.terminalCreate, canAttach = backend.capabilities.value.terminalAttach)
                     } else {
                         orcaRows[profile.id] = OrcaRow(cached, backend.connectionState.value, refreshing = false)
                     }
@@ -230,8 +251,11 @@ private class HomeRefresh {
                     if (err is CancellationException || (err is CodedError && err.code == ErrorCode.CANCELLED)) return@withPermit
                     val state = backend.connectionState.value
                     if (err is OrcaAuthRejectedException) {
-                        orcaAuth.markRevoked(profile.id)
-                        orcaCache.clear(profile.id)
+                        val revoked = withContext(Dispatchers.IO) {
+                            orcaAuth.markRevoked(profile.id, authGen, orcaCache).also { if (it) store.forgetOrca(profile.id) }
+                        }
+                        if (!revoked || orcaRevisions[profile.id] != rev) return@withPermit
+                        onOrcaCleared(profile.id)
                         orcaRows[profile.id] = OrcaRow(null, BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked))
                         return@withPermit
                     }
@@ -437,7 +461,7 @@ private class HomeRefresh {
     DisposableEffect(Unit) { onDispose {
         orcaJobs.values.toList().forEach { it.cancel() }
         backendRegistry.close()
-        clients.toList().forEach { it.cancel() }
+        clients.forEach { it.cancel() }
         refreshes.values.forEach { it.handedOff?.close(); it.handedOff = null }
     } }
     fun refreshVisibleFolders(returnedProfileId: String? = null) {
@@ -485,7 +509,7 @@ private class HomeRefresh {
                 stopped = true; openingJob?.cancel()
                 jobs.values.toList().forEach { it.cancel() }
                 orcaJobs.values.toList().forEach { it.cancel() }
-                clients.toList().forEach { it.cancel() }
+                clients.forEach { it.cancel() }
                 refreshes.values.forEach { it.handedOff?.close(); it.handedOff = null }
                 rows.keys.toList().forEach { id -> rows[id]?.let { rows[id] = it.copy(refreshing=false) } }
                 orcaRows.keys.toList().forEach { id -> orcaRows[id]?.let { orcaRows[id] = it.copy(refreshing=false) } }
@@ -562,31 +586,37 @@ private class HomeRefresh {
                 // Counts of tasks that need the user, from the same cached snapshots as the dots.
                 val hasAnyOrca = profiles.any { it.enableOrca }
                 val summaryRows = profiles.map { profile -> rows[profile.id] ?: HomeRow(if (profile.enableTmux) cache.read(profile) else null) }
-                val summaryOrca = remember(profiles, orcaRows.toMap(), orcaAuthRevision) {
-                    profiles.associate { p ->
-                        val existing = orcaRows[p.id]
-                        if (existing != null) p.id to existing
-                        else if (!p.enableOrca) p.id to OrcaRow()
-                        else {
-                            val rec = orcaAuth.record(p.id)
-                            val gen = orcaAuth.generation(p.id)
-                            val snap = rec?.let { orcaCache.read(p.id, gen, it.runtimeId) }
-                            val st = when {
-                                rec == null -> BackendConnectionState.PAIRING_REQUIRED
-                                rec.revoked -> BackendConnectionState.REVOKED
-                                else -> BackendConnectionState.DISABLED
+                LaunchedEffect(profiles, orcaAuthRevision) {
+                    profiles.filter { it.enableOrca }.forEach { p ->
+                        val rec = orcaAuth.record(p.id)
+                        val fallback = when {
+                            rec == null -> OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
+                            rec.revoked -> OrcaRow(state = BackendConnectionState.REVOKED, error = uiText(R.string.orca_revoked))
+                            rec.verifiedRouteRevision != store.orcaTargetRevision(p) ->
+                                OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED, error = uiText(R.string.orca_route_changed))
+                            else -> {
+                                val snap = withContext(Dispatchers.IO) {
+                                    orcaCache.read(p.id, rec.authGeneration, rec.runtimeId)
+                                }
+                                if (orcaAuth.generation(p.id) != rec.authGeneration) return@forEach
+                                OrcaRow(snap, identityConflict = orcaAuth.conflictingProfiles(p.id).isNotEmpty())
                             }
-                            p.id to OrcaRow(snap, st, identityConflict = orcaAuth.conflictingProfiles(p.id).isNotEmpty())
                         }
+                        val existing = orcaRows[p.id]
+                        if (existing == null) orcaRows[p.id] = fallback
+                        else if (existing.snapshot == null && existing.state in setOf(BackendConnectionState.SYNCING,
+                                BackendConnectionState.SERVICE_UNAVAILABLE, BackendConnectionState.ERROR))
+                            orcaRows[p.id] = existing.copy(snapshot = fallback.snapshot)
                     }
                 }
+                val summaryOrca = orcaRows.toMap()
                 // Same rule as the card dots: a fresh snapshot is stamped after the last minute tick,
                 // so the clock must be re-read when any snapshot changes, or new readings count as gray.
                 val summaryNow = remember(statusClock, summaryRows.map { it.snapshot }) { System.currentTimeMillis() }
                 val summary = summaryRows.flatMap { row ->
                     if(row.error!=null) emptyList() else row.snapshot?.let { s -> s.tasks.map { s.taskState(it,summaryNow) } }.orEmpty()
                 } + summaryOrca.values.flatMap { row ->
-                    if (row.error != null) emptyList() else row.snapshot?.items.orEmpty().map { it.state.toTaskState() }
+                    if (!row.isFresh(statusClock)) emptyList() else row.snapshot?.items.orEmpty().map { it.state.toTaskState() }
                 }
                 val attentionCount = summary.count { it==TaskState.ATTENTION }; val runningCount = summary.count { it==TaskState.RUNNING }
                 if(attentionCount+runningCount>0) Row(Modifier.padding(start=4.dp,top=10.dp),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -632,6 +662,19 @@ private class HomeRefresh {
                     // never overwrite saved folder/server collapse preferences.
                     val search = query.trim()
                     val recent = store.recent()
+                    if (search.isEmpty() && statusFilter == "all") {
+                        recent.firstOrNull { it.isChat }?.let { chat ->
+                            profiles.firstOrNull { chat.matches(it) }?.let { profile ->
+                                TextButton(onClick = { onOpen(profile, chat, null) },
+                                    modifier = Modifier.testTag("orca-recent-chat")) {
+                                    AppIcon(UiSymbol.CLOCK, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(stringResource(R.string.chat_recent, privacySettings.label(profile, privacyDisplay),
+                                        chat.sessionName), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
                     val ordered = organization.ordered(profiles,sort,recent)
                     val memberships = remember(profiles,folders,organizationRevision) { profiles.associate { it.id to organization.folderOf(it.id) } }
                     val groups = folders.map { it.id to it.name } + listOf(null to ungroupedLabel)
@@ -644,21 +687,18 @@ private class HomeRefresh {
                             val tmuxRow = rows[profile.id] ?: HomeRow(if (profile.enableTmux) cache.read(profile) else null)
                             val matchesText = search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
                                 tmuxRow.snapshot?.tasks?.any { it.matchesSearch(search) } == true ||
-                                orcaRow?.snapshot?.items?.any {
-                                    it.title.contains(search, ignoreCase = true) ||
-                                        it.subtitle.orEmpty().contains(search, ignoreCase = true) ||
-                                        it.workspace?.name.orEmpty().contains(search, ignoreCase = true)
-                                } == true
+                                orcaRow?.snapshot?.items?.any { it.matchesOrcaSearch(search) } == true
+                            val freshItems = orcaRow?.takeIf { it.isFresh(statusClock) }?.snapshot?.items.orEmpty()
                             val matchesFilter = when (statusFilter) {
                                 "all" -> true
                                 "offline" -> tmuxRow.error != null || orcaRow?.error != null ||
                                     orcaRow?.state in setOf(BackendConnectionState.SERVICE_UNAVAILABLE, BackendConnectionState.IDLE_STOPPED, BackendConnectionState.ERROR)
                                 "attention" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.ATTENTION } == true ||
-                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.ATTENTION } == true
+                                    freshItems.any { it.state.toTaskState() == TaskState.ATTENTION } == true
                                 "running" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.RUNNING } == true ||
-                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.RUNNING } == true
+                                    freshItems.any { it.state.toTaskState() == TaskState.RUNNING } == true
                                 "completed" -> tmuxRow.snapshot?.tasks?.any { tmuxRow.snapshot.taskState(it, summaryNow) == TaskState.COMPLETED } == true ||
-                                    orcaRow?.snapshot?.items?.any { it.state.toTaskState() == TaskState.COMPLETED } == true
+                                    freshItems.any { it.state.toTaskState() == TaskState.COMPLETED } == true
                                 else -> true
                             }
                             matchesText && matchesFilter
@@ -733,7 +773,7 @@ private class HomeRefresh {
                                 }
                                 AppIconButton(UiSymbol.TERMINAL,openSshLabel,{open(profile,null)},Modifier.testTag("ssh-${profile.id}"),tone=IconTone.ACCENT)
                                 if (profile.enableTmux) AppIconButton(UiSymbol.PLUS,stringResource(R.string.home_new_tmux),{requestNewTmux(profile)},Modifier.testTag("new-tmux-${profile.id}"),enabled=!tmuxBlocked)
-                                else if (profile.enableOrca) AppIconButton(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{creatingOrca = profile to orcaState.snapshot?.workspaces.orEmpty()},Modifier.testTag("new-orca-${profile.id}"),enabled=orcaState.state == BackendConnectionState.READY && !orcaState.snapshot?.workspaces.isNullOrEmpty())
+                                else if (profile.enableOrca) AppIconButton(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{creatingOrca = profile to orcaState.snapshot?.workspaces.orEmpty()},Modifier.testTag("new-orca-${profile.id}"),enabled=orcaState.state == BackendConnectionState.READY && orcaState.canCreate && !orcaState.snapshot?.workspaces.isNullOrEmpty())
                                 AppIconButton(UiSymbol.REFRESH,refreshServerLabel,{refresh(profile)},Modifier.testTag("refresh-${profile.id}"),enabled=!anyRefreshing) {
                                     if(anyRefreshing) CircularProgressIndicator(Modifier.size(15.dp),strokeWidth=2.dp)
                                     else AppIcon(UiSymbol.REFRESH,modifier=Modifier.size(17.dp),tint=if((state.error!=null && state.challenge==null) || orcaState.error!=null) StatusColors.attention() else LocalContentColor.current)
@@ -806,37 +846,52 @@ private class HomeRefresh {
                                     } else if (orcaState.error != null) {
                                         NoticeStrip(orcaState.error.string(), Tone.WARNING, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
                                     }
+                                    val stale = !orcaState.isFresh(statusClock)
+                                    if (orcaState.snapshot != null && (stale || !orcaState.snapshot.complete)) {
+                                        Text(stringResource(if (orcaState.snapshot.complete) R.string.orca_cached else R.string.orca_partial),
+                                            Modifier.padding(horizontal=16.dp), style=MaterialTheme.typography.labelSmall)
+                                    }
                                     val orcaItems = orcaState.snapshot?.items.orEmpty().filter { item ->
                                         search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
-                                            item.title.contains(search, ignoreCase = true) ||
-                                            item.subtitle.orEmpty().contains(search, ignoreCase = true) ||
-                                            item.workspace?.name.orEmpty().contains(search, ignoreCase = true)
+                                            item.matchesOrcaSearch(search)
                                     }
                                     if (orcaItems.isEmpty() && orcaState.snapshot != null && !orcaState.refreshing && orcaState.error == null) {
                                         HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                         Text(stringResource(R.string.orca_no_sessions), Modifier.padding(horizontal=16.dp, vertical=14.dp), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    val groupedOrca = if (projectView) orcaItems.groupBy { it.workspace?.name ?: "" } else mapOf("" to orcaItems)
-                                    groupedOrca.forEach { (wsName, items) ->
+                                    val groupedOrca = if (projectView) orcaItems.groupBy { it.workspace?.projectId to it.ref.workspaceId } else mapOf((null to null) to orcaItems)
+                                    groupedOrca.forEach { (_, items) ->
+                                        val ws = items.firstOrNull()?.workspace
+                                        val wsName = listOfNotNull(ws?.projectName, ws?.name, ws?.branch).distinct().joinToString(" · ")
                                         if (projectView && wsName.isNotEmpty()) {
                                             HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                             Text(privacySettings.maskPath(wsName, privacyDisplay), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
                                         }
                                         items.forEach { item ->
+                                            val chat = item.ref.kind == SessionKind.CHAT
                                             HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                             Row(
                                                 Modifier.fillMaxWidth().heightIn(min=46.dp)
-                                                    .clickable { onOpenOrca(profile, item) }
+                                                    .clickable(enabled = (chat || orcaState.canAttach) && !item.orphaned && item.ref.executionHost?.isLocalServer == true) { onOpenOrca(profile, item) }
                                                     .testTag("orca-${profile.id}-${item.ref.handle ?: item.ref.stableId}")
                                                     .padding(start=16.dp, end=12.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
-                                                TaskStatusDot(if (orcaState.error == null) item.state.toTaskState() else TaskState.UNKNOWN, "orca-status-${profile.id}-${item.ref.stableId}")
+                                                TaskStatusDot(if (!stale && orcaState.error == null) item.state.toTaskState() else TaskState.UNKNOWN, "orca-status-${profile.id}-${item.ref.stableId}")
                                                 Column(Modifier.weight(1f)) {
-                                                    Text(item.title, color=MaterialTheme.colorScheme.onSurface, style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium), maxLines=1, overflow=TextOverflow.Ellipsis)
+                                                    Text(if (chat && privacyDisplay) item.ref.chatLabel() else item.title, color=MaterialTheme.colorScheme.onSurface, style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium), maxLines=1, overflow=TextOverflow.Ellipsis)
                                                     item.subtitle?.let { sub ->
                                                         Text(privacySettings.maskPath(sub, privacyDisplay), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant, maxLines=1, overflow=TextOverflow.Ellipsis)
                                                     }
+                                                }
+                                                if (chat) {
+                                                    val state = if (stale || orcaState.error != null) AgentState.UNKNOWN else item.state
+                                                    Text(stringResource(R.string.chat_badge, stringResource(state.chatLabelRes())),
+                                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                                }
+                                                if (item.orphaned || item.ref.executionHost?.isLocalServer != true || !item.writable) {
+                                                    Text(stringResource(if (item.orphaned || item.ref.executionHost?.isLocalServer != true)
+                                                        R.string.orca_unavailable else R.string.orca_mode_view), style=MaterialTheme.typography.labelSmall)
                                                 }
                                                 AppIcon(UiSymbol.NEXT, modifier=Modifier.size(16.dp), tint=MaterialTheme.colorScheme.onSurfaceVariant)
                                             }
@@ -857,7 +912,7 @@ private class HomeRefresh {
                             }
                             if (profile.enableOrca) {
                                 val orcaWorkspaces = orcaState.snapshot?.workspaces.orEmpty()
-                                if (orcaState.state == BackendConnectionState.READY && orcaWorkspaces.isNotEmpty()) {
+                                if (orcaState.state == BackendConnectionState.READY && orcaState.canCreate && orcaWorkspaces.isNotEmpty()) {
                                     SheetAction(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{menu=null;creatingOrca = profile to orcaWorkspaces},Modifier.testTag("new-orca-menu-${profile.id}"))
                                 }
                                 SheetAction(UiSymbol.SERVER,stringResource(R.string.orca_menu_auth),{menu=null;orcaDialogProfile=profile},Modifier.testTag("orca-auth-${profile.id}"),highlighted=!profile.enableTmux)
@@ -915,6 +970,7 @@ private class HomeRefresh {
                 jobs.remove(profile.id)?.cancel()
                 orcaJobs.remove(profile.id)?.cancel()
                 backendRegistry.unregisterProfile(profile.id)
+                onOrcaCleared(profile.id)
                 profiles=store.all();rows.remove(profile.id);orcaRows.remove(profile.id);delete=null
             }.onFailure { message=uiText(R.string.delete_server_failed) }
         },danger=true),dismiss=DialogAction(stringResource(R.string.common_cancel),{delete=null})) }
@@ -929,6 +985,10 @@ private class HomeRefresh {
                 privacyDisplay = privacyDisplay,
                 onTrustRequired = { trust = profile to it },
                 onChanged = {
+                    onOrcaCleared(profile.id)
+                    orcaJobs.remove(profile.id)?.cancel()
+                    orcaRevisions[profile.id] = (orcaRevisions[profile.id] ?: 0) + 1
+                    backendRegistry.unregister(profile.id, BackendKind.ORCA)
                     orcaAuthRevision++
                     orcaRows.remove(profile.id)
                     refreshOrca(profile, automatic = false, forceInterval = true)

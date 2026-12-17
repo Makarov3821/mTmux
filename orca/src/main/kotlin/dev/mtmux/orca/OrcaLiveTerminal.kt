@@ -5,7 +5,6 @@ import kotlinx.serialization.json.*
 import java.io.Closeable
 import java.io.IOException
 import java.net.URI
-import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.*
 import java.util.concurrent.atomic.AtomicBoolean
@@ -26,7 +25,7 @@ sealed interface OrcaTerminalEvent {
     data class Snapshot(val serialized: String, val cols: Int?, val rows: Int?) : OrcaTerminalEvent
     data class Output(val chunk: String, val utf16Units: Int) : OrcaTerminalEvent
     data class Resized(val cols: Int, val rows: Int) : OrcaTerminalEvent
-    data class Closed(val reason: String, val idleStopped: Boolean = false) : OrcaTerminalEvent
+    data class Closed(val reason: String, val idleStopped: Boolean = false, val retryable: Boolean = false) : OrcaTerminalEvent
 }
 
 data class OrcaCreatedTerminal(
@@ -50,9 +49,11 @@ class OrcaLiveTerminal private constructor(
     private val runtimeId: String,
     private val deviceId: String,
     val handle: String,
-    val incarnationId: String?,
+    initialIncarnationId: String?,
     private val onEvent: (OrcaTerminalEvent) -> Unit
 ) : Closeable {
+    var incarnationId: String? = initialIncarnationId
+        private set
     private val sendLock = Any()
     private val terminalStream = TerminalStream()
     private val rpcWaiters = ConcurrentHashMap<String, CompletableFuture<JsonObject>>()
@@ -71,6 +72,14 @@ class OrcaLiveTerminal private constructor(
     private val inputWriteLock = Any()
     @Volatile private var inputFrozen = false
 
+    @Volatile var writable = false
+        private set
+    @Volatile var worktreeId: String? = null
+        private set
+    @Volatile var worktreePath: String? = null
+        private set
+    private val firstSnapshot = CompletableFuture<Unit>()
+    private val modeLock = Any()
     val currentControlMode: OrcaControlMode get() = controlMode
     val isInputFrozen: Boolean get() = inputFrozen
 
@@ -82,12 +91,7 @@ class OrcaLiveTerminal private constructor(
     private fun readLoop() {
         try {
             while (!closed.get()) {
-                val frame = socket.receive(System.nanoTime() + TimeUnit.SECONDS.toNanos(60))
-                val message = if (frame.binary) {
-                    inflateOrcaFrame(cipher.open(frame.bytes, binary = true))
-                } else {
-                    OrcaSocket.Frame(cipher.open(Base64.getDecoder().decode(frame.bytes)), false)
-                }
+                val message = decryptOrcaFrame(cipher, socket.receiveStream())
                 if (message.binary) {
                     terminalStream.accept(message.bytes)?.let(::dispatchStreamEvent)
                     continue
@@ -102,22 +106,27 @@ class OrcaLiveTerminal private constructor(
                 }
             }
         } catch (err: Exception) {
-            val idleStopped = err is OrcaSocketClosedException && err.isIdleStopped
-            failAllWaiters(err)
-            if (closed.compareAndSet(false, true)) {
-                onEvent(OrcaTerminalEvent.Closed(err.message ?: "Orca connection closed", idleStopped))
-            }
+            terminate(err)
+        }
+    }
+
+    private fun terminate(err: Exception) {
+        if (!closed.compareAndSet(false, true)) return
+        val idle = (err as? OrcaSocketClosedException)?.isIdleStopped == true ||
+            (err as? RpcRejectedException)?.code == "runtime_idle_stopped"
+        val retry = !idle && err is IOException &&
+            (err !is OrcaSocketClosedException || err.code in setOf(1001, 1006, 1011, 1012, 1013))
+        firstSnapshot.completeExceptionally(err)
+        failAllWaiters(err)
+        try {
+            onEvent(OrcaTerminalEvent.Closed("Orca stream closed", idle, retry))
+        } finally {
+            release()
         }
     }
 
     private fun handleSubscriptionControlMessage(reply: JsonObject) {
-        if (reply["ok"] != JsonPrimitive(true)) {
-            val err = (reply["error"] as? JsonObject)?.get("code")?.jsonPrimitive?.contentOrNull ?: "stream_error"
-            if (closed.compareAndSet(false, true)) {
-                onEvent(OrcaTerminalEvent.Closed("Orca terminal stream rejected ($err)"))
-            }
-            return
-        }
+        rpcResult(runtimeId, reply, checkNotNull(subscriptionId), "terminal.subscribe")
         val res = reply["result"] as? JsonObject ?: return
         if (res["type"] == JsonPrimitive("subscribed")) {
             val streamId = res.getValue("streamId").jsonPrimitive.long
@@ -139,7 +148,9 @@ class OrcaLiveTerminal private constructor(
                 val cols = (event["cols"] as? JsonPrimitive)?.intOrNull
                 val rows = (event["rows"] as? JsonPrimitive)?.intOrNull
                 onEvent(OrcaTerminalEvent.Snapshot(serialized, cols, rows))
+                firstSnapshot.complete(Unit)
             }
+            "closed", "exit", "exited", "unsubscribed" -> error("Terminal exited")
             "data" -> {
                 val chunk = (event["chunk"] as? JsonPrimitive)?.contentOrNull.orEmpty()
                 if (chunk.isNotEmpty()) {
@@ -160,8 +171,7 @@ class OrcaLiveTerminal private constructor(
         }
     }
 
-    private fun sendRaw(method: String, params: JsonObject): String {
-        val id = UUID.randomUUID().toString()
+    private fun sendRaw(method: String, params: JsonObject, id: String) {
         val request = buildJsonObject {
             put("id", id)
             put("method", method)
@@ -171,75 +181,52 @@ class OrcaLiveTerminal private constructor(
             check(!closed.get()) { "Orca terminal closed" }
             socket.send(cipher.seal(request.toString().toByteArray()).base64())
         }
-        return id
     }
 
     fun call(method: String, params: JsonObject = JsonObject(emptyMap()), timeoutMs: Long = 10_000): JsonElement {
         val future = CompletableFuture<JsonObject>()
-        val id = synchronized(sendLock) {
-            check(!closed.get()) { "Orca terminal closed" }
-            val reqId = UUID.randomUUID().toString()
-            rpcWaiters[reqId] = future
-            val request = buildJsonObject {
-                put("id", reqId)
-                put("method", method)
-                put("params", params)
-            }
-            try {
-                socket.send(cipher.seal(request.toString().toByteArray()).base64())
-            } catch (err: Exception) {
-                rpcWaiters.remove(reqId)
-                throw err
-            }
-            reqId
-        }
+        val id = UUID.randomUUID().toString()
+        rpcWaiters[id] = future
         val reply = try {
+            sendRaw(method, params, id)
             future.get(timeoutMs, TimeUnit.MILLISECONDS)
         } catch (err: TimeoutException) {
-            rpcWaiters.remove(id)
             throw IOException("Orca RPC timed out: $method", err)
         } catch (err: ExecutionException) {
             throw (err.cause ?: err)
+        } finally {
+            rpcWaiters.remove(id)
         }
         val error = reply["error"] as? JsonObject
         if (method != "rpc.readStagedReply" && error?.get("code") == JsonPrimitive("reply_staged")) {
-            return parseResult(readStagedParts(error.getValue("data").jsonObject), id, method)
+            val staged = readParts(error.getValue("data").jsonObject) { name, body -> call(name, body) }
+            return rpcResult(runtimeId, staged, id, method)
         }
-        return parseResult(reply, id, method)
+        return rpcResult(runtimeId, reply, id, method)
     }
 
-    private fun readStagedParts(handle: JsonObject): JsonObject {
-        val length = handle.getValue("length").jsonPrimitive.int
-        require(length in 1..(64 * 1024 * 1024))
-        val replyId = handle.getValue("replyId").jsonPrimitive.content
-        val text = StringBuilder()
-        var bytes = 0
-        var count = 0
-        while (text.length < length) {
-            check(++count <= 66)
-            val part = call("rpc.readStagedReply", buildJsonObject {
-                put("replyId", replyId)
-                put("offset", text.length)
-            }).jsonObject.getValue("text").jsonPrimitive.content
-            bytes += part.toByteArray().size
-            require(part.isNotEmpty() && bytes <= 64 * 1024 * 1024 && text.length + part.length <= length)
-            text.append(part)
+    /** Check a stale connection after the Android default network changes. */
+    fun checkConnection() {
+        if (closed.get() || socket.activeWithin(3)) return
+        try {
+            call("status.get", timeoutMs = 8_000)
+        } catch (err: Exception) {
+            terminate(err)
         }
-        return json(text.toString())
     }
 
-    private fun parseResult(reply: JsonObject, id: String, method: String): JsonElement {
-        check(reply["id"] == JsonPrimitive(id)) { "Unexpected Orca reply ID" }
-        if (reply["ok"] != JsonPrimitive(true)) {
-            val error = reply["error"] as? JsonObject
-            val code = (error?.get("code") as? JsonPrimitive)?.contentOrNull ?: "unknown"
-            val reason = (error?.get("message") as? JsonPrimitive)?.contentOrNull ?: ""
-            throw RpcRejectedException(method, code, reason)
-        }
-        check(reply.getValue("_meta").jsonObject["runtimeId"] == JsonPrimitive(runtimeId)) {
-            "Orca runtime changed"
-        }
-        return reply.getValue("result")
+    fun resolvePath(path: String): String? {
+        val workspace = worktreeId ?: return null
+        val result = call("files.resolveTerminalPath", buildJsonObject {
+            put("worktree", workspace)
+            put("terminal", handle)
+            put("pathText", path)
+        }).jsonObject
+        if (result["exists"] != JsonPrimitive(true) || result["isDirectory"] == JsonPrimitive(true)) return null
+        return result["absolutePath"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith('/') }
+            ?: result["relativePath"]?.jsonPrimitive?.contentOrNull?.let { relative ->
+                worktreePath?.let { "${it.trimEnd('/')}/$relative" }
+            }
     }
 
     private fun targetJson(): JsonObject = buildJsonObject {
@@ -262,25 +249,29 @@ class OrcaLiveTerminal private constructor(
                 put("outputAck", 1)
             }
         }
-        subscriptionId = sendRaw("terminal.subscribe", params)
+        val id = UUID.randomUUID().toString()
+        subscriptionId = id
+        sendRaw("terminal.subscribe", params, id)
+        try {
+            firstSnapshot.get(15, TimeUnit.SECONDS)
+        } catch (err: ExecutionException) {
+            throw err.cause ?: err
+        } catch (err: TimeoutException) {
+            throw IOException("Orca initial snapshot timed out", err)
+        }
     }
 
     /** Reports UTF-16 code units parsed by xterm.js; batched to match Orca credit pacing. */
     fun acknowledgeParsed(utf16Units: Int) {
         if (utf16Units <= 0 || closed.get() || streamToken == null) return
-        var flushNow = 0
         synchronized(ackLock) {
+            if (closed.get()) return
             pendingAckUnits += utf16Units
-            if (pendingAckUnits >= ACK_BATCH_UNITS) {
-                flushNow = pendingAckUnits
-                pendingAckUnits = 0
-                ackTask?.cancel(false)
-                ackTask = null
-            } else if (ackTask == null && !ackScheduler.isShutdown) {
-                ackTask = ackScheduler.schedule({ flushAck() }, ACK_DELAY_MS, TimeUnit.MILLISECONDS)
-            }
+            val immediate = pendingAckUnits >= ACK_BATCH_UNITS
+            if (ackTask != null && (!immediate || ackTask!!.getDelay(TimeUnit.MILLISECONDS) <= 0)) return
+            ackTask?.cancel(false)
+            ackTask = ackScheduler.schedule(::flushAck, if (immediate) 0L else ACK_DELAY_MS, TimeUnit.MILLISECONDS)
         }
-        if (flushNow > 0) sendAckAsync(flushNow)
     }
 
     private fun flushAck() {
@@ -288,44 +279,69 @@ class OrcaLiveTerminal private constructor(
             ackTask = null
             pendingAckUnits.also { pendingAckUnits = 0 }
         }
-        if (units > 0) sendAckAsync(units)
-    }
-
-    private fun sendAckAsync(units: Int) {
-        val token = streamToken ?: return
-        if (closed.get()) return
-        runCatching {
-            call("terminal.ackOutput", buildJsonObject {
-                put("streamToken", token)
+        if (units <= 0 || closed.get()) return
+        try {
+            val result = call("terminal.ackOutput", buildJsonObject {
+                put("streamToken", checkNotNull(streamToken))
                 put("units", units)
             }, timeoutMs = 5_000)
+            if (result.jsonObject["credited"] != JsonPrimitive(true)) throw IOException("Output credit lost")
+        } catch (err: Exception) {
+            // Credits are incremental. An ambiguous reply requires a fresh snapshot, never a replay.
+            terminate(err)
         }
     }
 
-    fun setControlMode(mode: OrcaControlMode, phoneCols: Int, phoneRows: Int) {
-        val displayMode = if (mode == OrcaControlMode.PHONE_FIT) "auto" else "desktop"
-        val res = call("terminal.setDisplayMode", buildJsonObject {
+    private fun display(mode: String) {
+        val result = call("terminal.setDisplayMode", buildJsonObject {
             targetJson().forEach { (k, v) -> put(k, v) }
-            put("mode", displayMode)
-        }).jsonObject
-        check(res["mode"] == JsonPrimitive(displayMode)) { "Unexpected display mode reply" }
-        controlMode = mode
-        if (mode == OrcaControlMode.PHONE_FIT && phoneCols > 0 && phoneRows > 0) {
-            resize(phoneCols, phoneRows)
-        }
-        if (mode != OrcaControlMode.VIEW_ONLY) {
-            inputFrozen = false
-        }
+            put("mode", mode)
+        }, timeoutMs = 3_000).jsonObject
+        check(result["mode"] == JsonPrimitive(mode))
     }
 
-    fun resize(cols: Int, rows: Int): Boolean {
+    private var ownsFit = false
+
+    fun setControlMode(mode: OrcaControlMode, phoneCols: Int, phoneRows: Int) = synchronized(modeLock) {
+        check(!closed.get())
+        if (mode != OrcaControlMode.VIEW_ONLY) {
+            check(writable && !inputFrozen)
+            synchronized(inputWriteLock) { openInputSession() }
+        }
+        if (mode == OrcaControlMode.PHONE_FIT) {
+            require(phoneCols > 0 && phoneRows > 0)
+            try {
+                display("auto")
+                ownsFit = true
+                check(updateViewport(phoneCols, phoneRows)) { "Orca viewport not applied" }
+            } catch (err: Exception) {
+                if (ownsFit) runCatching { display("desktop"); ownsFit = false }
+                throw err
+            }
+        } else if (ownsFit) {
+            display("desktop")
+            ownsFit = false
+        }
+        controlMode = mode
+    }
+
+    fun resize(cols: Int, rows: Int): Boolean = synchronized(modeLock) {
         if (cols <= 0 || rows <= 0 || closed.get() || controlMode != OrcaControlMode.PHONE_FIT) return false
+        updateViewport(cols, rows)
+    }
+
+    private fun updateViewport(cols: Int, rows: Int): Boolean {
         val res = call("terminal.updateViewport", buildJsonObject {
             targetJson().forEach { (k, v) -> put(k, v) }
             putJsonObject("viewport") { put("cols", cols); put("rows", rows) }
         }).jsonObject
-        return res["applied"] == JsonPrimitive(true)
+        return res["updated"] == JsonPrimitive(true) && res["applied"] == JsonPrimitive(true)
     }
+
+    private fun openInputSession(): String = inputSessionId ?: checkNotNull(
+        call("terminal.openInputSession", targetJson()).jsonObject["inputSessionId"]?.jsonPrimitive?.contentOrNull
+            ?.takeIf { it.isNotBlank() }
+    ).also { inputSessionId = it }
 
     /**
      * Writes sequenced input to the Orca PTY. Never auto-resends on ambiguous transport failure;
@@ -335,15 +351,7 @@ class OrcaLiveTerminal private constructor(
         if (closed.get() || controlMode == OrcaControlMode.VIEW_ONLY || inputFrozen) {
             return OrcaWriteResult(OrcaWriteOutcome.REFUSED)
         }
-        val session = try {
-            inputSessionId ?: call("terminal.openInputSession", targetJson()).jsonObject
-                .getValue("inputSessionId").jsonPrimitive.contentOrNull
-                ?.also { inputSessionId = it }
-                ?: return OrcaWriteResult(OrcaWriteOutcome.REFUSED)
-        } catch (_: Exception) {
-            inputFrozen = true
-            return OrcaWriteResult(OrcaWriteOutcome.REFUSED)
-        }
+        val session = inputSessionId ?: return OrcaWriteResult(OrcaWriteOutcome.REFUSED)
         val seq = inputSequence.incrementAndGet()
         return try {
             val reply = call("terminal.send", buildJsonObject {
@@ -357,7 +365,10 @@ class OrcaLiveTerminal private constructor(
             }).jsonObject.getValue("send").jsonObject
             val accepted = reply["accepted"] == JsonPrimitive(true)
             val written = (reply["bytesWritten"] as? JsonPrimitive)?.intOrNull ?: 0
-            if (accepted) {
+            if (reply["writeSettlement"]?.jsonObject?.get("outcome") == JsonPrimitive("unverifiable")) {
+                inputFrozen = true
+                OrcaWriteResult(OrcaWriteOutcome.DELIVERY_UNKNOWN, seq)
+            } else if (accepted) {
                 OrcaWriteResult(OrcaWriteOutcome.ACCEPTED, seq, written)
             } else {
                 inputFrozen = true
@@ -374,26 +385,25 @@ class OrcaLiveTerminal private constructor(
 
     /** Cleanly releases phone fit back to desktop geometry and detaches without stopping remote PTY. */
     fun detach() {
-        if (controlMode == OrcaControlMode.PHONE_FIT && !closed.get()) {
-            runCatching {
-                call("terminal.setDisplayMode", buildJsonObject {
-                    targetJson().forEach { (k, v) -> put(k, v) }
-                    put("mode", "desktop")
-                }, timeoutMs = 2_000)
-            }
+        synchronized(modeLock) {
+            if (ownsFit && !closed.get()) runCatching { display("desktop") }
+            close()
         }
-        close()
+    }
+
+    private fun release() {
+        synchronized(ackLock) { ackScheduler.shutdownNow() }
+        runCatching { socket.close() }
+        runCatching { stream.close() }
     }
 
     override fun close() {
-        val wasOpen = closed.compareAndSet(false, true)
-        ackScheduler.shutdownNow()
-        failAllWaiters(IOException("Orca terminal closed"))
-        runCatching { socket.close() }
-        runCatching { stream.close() }
-        if (wasOpen) {
-            onEvent(OrcaTerminalEvent.Closed("Detached"))
-        }
+        if (!closed.compareAndSet(false, true)) return
+        val error = IOException("Orca terminal closed")
+        firstSnapshot.completeExceptionally(error)
+        failAllWaiters(error)
+        release()
+        onEvent(OrcaTerminalEvent.Closed("Detached"))
     }
 
     private fun failAllWaiters(err: Throwable) {
@@ -423,7 +433,7 @@ class OrcaLiveTerminal private constructor(
             expectedIncarnationId: String?,
             cols: Int,
             rows: Int,
-            initialMode: OrcaControlMode = OrcaControlMode.PHONE_FIT,
+            initialMode: OrcaControlMode = OrcaControlMode.VIEW_ONLY,
             onEvent: (OrcaTerminalEvent) -> Unit
         ): OrcaLiveTerminal {
             require(port in 1..65535 && runtimeId.isNotBlank() && handle.isNotBlank())
@@ -431,49 +441,19 @@ class OrcaLiveTerminal private constructor(
             val stream = ssh.openLoopback(port)
             val socket = OrcaSocket(stream, URI("ws://127.0.0.1:$port"))
             try {
-                socket.connect()
-                socket.send(handshake.hello.toString())
-                val ready = socket.receive(System.nanoTime() + 10_000_000_000L)
-                check(!ready.binary)
-                val cipher = handshake.finish(json(ready.bytes.decodeToString(throwOnInvalidSequence = true)))
-                val authReq = buildJsonObject {
-                    put("type", "e2ee_auth")
-                    put("v", 2)
-                    put("transcriptHashB64", cipher.transcript.base64())
-                    put("deviceId", device.id)
-                    put("deviceProofB64", proveDevice(device, "auth", cipher.transcript))
-                    putJsonArray("clientCapabilities") {
-                        add("transport.compressed-frames.v1")
-                        add("rpc.staged-reply.v1")
-                        add("terminal.host-pane-respawn.v1")
-                    }
-                }
-                socket.send(cipher.seal(authReq.toString().toByteArray()).base64())
-                val authRaw = socket.receive(System.nanoTime() + 10_000_000_000L)
-                val authMsg = if (authRaw.binary) {
-                    inflateOrcaFrame(cipher.open(authRaw.bytes, binary = true))
-                } else {
-                    OrcaSocket.Frame(cipher.open(Base64.getDecoder().decode(authRaw.bytes)), false)
-                }
-                val authReply = json(authMsg.bytes.decodeToString(throwOnInvalidSequence = true))
-                if (authReply != buildJsonObject {
-                        put("type", "e2ee_authenticated")
-                        put("v", 2)
-                        put("transcriptHashB64", cipher.transcript.base64())
-                    }) {
-                    throw OrcaAuthRejectedException()
-                }
-
+                val cipher = authenticate(socket, handshake, null, device)
                 val live = OrcaLiveTerminal(stream, socket, cipher, runtimeId, device.id, handle, expectedIncarnationId, onEvent)
                 try {
                     // Verify protocol compatibility and exact target terminal existence before subscribing.
                     val status = live.call("status.get").jsonObject
-                    val proto = (status["protocolVersion"] as? JsonPrimitive)?.intOrNull ?: 0
-                    val ver = (status["appVersion"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-                    if (proto !in OrcaInventory.MIN_PROTOCOL_VERSION..OrcaInventory.MAX_PROTOCOL_VERSION) {
-                        throw OrcaIncompatibleVersionException(proto, ver)
-                    }
-                    val list = live.call("terminal.list").jsonObject.getValue("terminals").jsonArray
+                    OrcaInventory.checkProtocol(status)
+                    check(JsonPrimitive("terminal.binary-stream.v1") in status.getValue("capabilities").jsonArray)
+                    val list = live.call("terminal.list", buildJsonObject {
+                        putJsonArray("handles") { add(handle) }
+                        put("includePreview", false)
+                        put("includeVisualLayouts", false)
+                        put("requireFreshPtyLiveness", true)
+                    }).jsonObject.getValue("terminals").jsonArray
                     val matched = list.firstOrNull { (it as? JsonObject)?.get("handle") == JsonPrimitive(handle) }?.jsonObject
                         ?: throw IllegalStateException("Orca terminal no longer exists")
                     val execHost = (matched["executionHostId"] as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -481,21 +461,17 @@ class OrcaLiveTerminal private constructor(
                         "Orca terminal does not belong to this local server"
                     }
                     val actualInc = (matched["incarnationId"] as? JsonPrimitive)?.contentOrNull
-                    if (!expectedIncarnationId.isNullOrBlank() && actualInc != null && actualInc != expectedIncarnationId) {
+                    if (!expectedIncarnationId.isNullOrBlank() && actualInc != expectedIncarnationId) {
                         throw IllegalStateException("Orca terminal incarnation changed")
                     }
-                    val initialDisplayMode = if (initialMode == OrcaControlMode.PHONE_FIT) "auto" else "desktop"
-                    live.call("terminal.setDisplayMode", buildJsonObject {
-                        live.targetJson().forEach { (k, v) -> put(k, v) }
-                        put("mode", initialDisplayMode)
-                    })
-                    live.controlMode = initialMode
-                    live.subscribe(
-                        cols = cols,
-                        rows = rows,
-                        explicitUserIntent = initialMode == OrcaControlMode.PHONE_FIT,
-                        includeViewport = initialMode == OrcaControlMode.PHONE_FIT
-                    )
+                    check(matched["orphaned"] != JsonPrimitive(true) && matched["connected"] != JsonPrimitive(false))
+                    live.incarnationId = actualInc
+                    live.writable = matched["writable"] == JsonPrimitive(true) &&
+                        OrcaInventory.supportsOrderedInput(status)
+                    live.worktreeId = matched["worktreeId"]?.jsonPrimitive?.contentOrNull
+                    live.worktreePath = matched["worktreePath"]?.jsonPrimitive?.contentOrNull
+                    live.subscribe(cols, rows, explicitUserIntent = false, includeViewport = false)
+                    if (initialMode != OrcaControlMode.VIEW_ONLY) live.setControlMode(initialMode, cols, rows)
                     return live
                 } catch (err: Exception) {
                     live.close()
@@ -520,6 +496,16 @@ class OrcaLiveTerminal private constructor(
         ): OrcaCreatedTerminal {
             require(worktreeId.isNotBlank() && title.isNotBlank())
             return MobileClient(ssh, port, runtimeId).connected(device) { rpc ->
+                val status = rpc.call("status.get").jsonObject
+                OrcaInventory.checkProtocol(status)
+                check(JsonPrimitive("session-tabs.create-terminal-shell.v1") in status.getValue("capabilities").jsonArray)
+                val worktrees = OrcaInventory.listAll("worktrees") { limit ->
+                    rpc.call("worktree.list", buildJsonObject { put("limit", limit) }).jsonObject
+                }.getValue("worktrees").jsonArray
+                val target = worktrees.single { it.jsonObject["id"] == JsonPrimitive(worktreeId) }.jsonObject
+                check(target["path"] == JsonPrimitive(worktreePath))
+                val host = target["executionHostId"] ?: target["hostId"]
+                check(OrcaInventory.isLocalExecutionHost(host?.jsonPrimitive?.contentOrNull.orEmpty(), runtimeId))
                 val created = rpc.call("session.tabs.createTerminal", buildJsonObject {
                     put("worktree", worktreeId)
                     put("title", title.trim())
@@ -533,12 +519,5 @@ class OrcaLiveTerminal private constructor(
             }
         }
 
-        private fun proveDevice(device: MobileDevice, purpose: String, hash: ByteArray): String {
-            val signer = org.bouncycastle.crypto.signers.Ed25519Signer()
-            signer.init(true, device.key)
-            val message = "orca-device-proof/v1\u0000$purpose\u0000".toByteArray() + hash
-            signer.update(message, 0, message.size)
-            return signer.generateSignature().base64()
-        }
     }
 }

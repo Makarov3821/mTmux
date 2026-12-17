@@ -13,7 +13,11 @@ def main():
     parser.add_argument("server", type=Path)
     parser.add_argument("profile", type=Path)
     parser.add_argument("port", type=int)
+    parser.add_argument("--chat-codex", type=Path, help="Codex binary for a private loopback model fixture")
+    parser.add_argument("--chat-opencode", type=Path, help="Also exercise OpenCode with the local model")
     args = parser.parse_args()
+    if args.chat_opencode and not args.chat_codex:
+        parser.error("--chat-opencode requires --chat-codex")
     home = args.profile.resolve()
     home.relative_to(Path(".tools/t").resolve())
     home.mkdir(mode=0o700)
@@ -23,6 +27,9 @@ def main():
     cli = data / "cli/bin/orca-ide"
     env = dict(HOME=str(home), TMPDIR=str(home), PATH="/usr/bin:/bin",
                ORCA_USER_DATA=str(data), ORCA_USER_DATA_PATH=str(data))
+    if args.chat_codex:
+        import orca_chat_fixture
+        model = orca_chat_fixture.install(home, env, args.chat_codex, args.chat_opencode)
 
     def run(*command):
         output = subprocess.check_output([cli, *command, "--environment", "local", "--json"],
@@ -48,6 +55,9 @@ def main():
                           version=status["appVersion"], terminal=terminal["handle"],
                           incarnation=terminal["incarnationId"], pid=terminal["processId"],
                           offlineSince=time.time())
+            if args.chat_codex:
+                record["chatFixture"] = "loopback-codex"
+                record["openCode"] = args.chat_opencode is not None
             (home / "fixture.json").write_text(json.dumps(record))
             print("ready", record["version"], args.port, flush=True)
             while not (home / "stop").exists():
@@ -56,6 +66,9 @@ def main():
                 time.sleep(0.5)
             run("terminal", "close", "--terminal", terminal["handle"])
         finally:
+            if args.chat_codex:
+                model.shutdown()
+                model.server_close()
             server.terminate()
             server.wait(timeout=15)
             # 只清理此临时目录内启动的守护进程。

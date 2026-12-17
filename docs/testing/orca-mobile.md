@@ -1,6 +1,6 @@
 # Orca Mobile 协议验证
 
-独立 JVM 模块 `:orca` 通过 `:core` 的最终 SSH 会话建立 direct-tcpip 通道。测试只使用独立测试实例。应用 APK 尚未依赖此模块。
+独立 JVM 模块 `:orca` 通过 `:core` 的最终 SSH 会话建立 direct-tcpip 通道。Standard 和 Voice 均依赖此模块。`-Pmtmux.orcaProbe=true` 只为 Android 测试添加 Orca 探针。请只在独立测试实例上运行。正式界面的验证步骤见 [P0 回归记录](orca-p0-validation.md)。
 
 ## 运行条件
 
@@ -46,11 +46,11 @@ Mobile 订阅声明 terminalBinaryStream，按 streamId 接收二进制快照和
 
 本次使用单台机器和一个服务实例。
 
-### 2026-12-15 G0 完整补充验证（1.4.300 & 1.4.309、多机与 Android 8/15）
+### 2026-12-15 G0 补充验证（1.4.300 和 1.4.309、同机多实例与 Android 8/15）
 
-在同机隔离目录 `.tools/t/ga`、`gb`、`gc`（均 1.4.309）与 `.tools/t/ge`（1.4.300）上补齐了 Phase 0（G0-01～G0-14）全部验证：
+在同机隔离目录 `.tools/t/ga`、`gb`、`gc`（均 1.4.309）与 `.tools/t/ge`（1.4.300）上执行了以下验证。接回端使用 CLI，仍需单独验证 Desktop 往返。
 
-- **双机隔离与突发输出（`ServerIsolationTest`）**：`ga` + `gb` 并行连接同名 `mtmux-g0` 终端；跨机密钥被拒；撤销 `ga` 不影响 `gb`；40,000 行中文/Emoji + alternate screen（600,454 字符经 30 帧 `0x7a` 压缩仅传 13,796 B）期间 `terminal.list` 正常响应、800 KiB 超限请求客户端拦截、12s 空闲流量 0 B 且收到 Pong。
+- **双实例隔离与突发输出（`ServerIsolationTest`）**：`ga` + `gb` 并行连接同名 `mtmux-g0` 终端；跨实例密钥被拒；撤销 `ga` 不影响 `gb`；40,000 行中文/Emoji + alternate screen（600,454 字符经 30 帧 `0x7a` 压缩仅传 13,796 B）期间 `terminal.list` 正常响应、800 KiB 超限请求客户端拦截、12s 空闲流量 0 B 且收到 Pong。
 - **超 15 分钟全离线接管（G0-02）**：`gc`（1.4.309，空闲 1033s）经 Android 15 接管后由 CLI 接回，原 `incarnationId`、`PID=131`、守护进程托管（`daemon-v74` + `pty-host-v1`）与离线/手机输出完整保留；`ge`（1.4.300，空闲 1190s）接管与接回确认原 `incarnationId`、`PID=125`、`daemon-v73`；本机 `Linger=yes`。
 - **双版本协议与边缘场景（`G0ProtocolVerificationTest`）**：1.4.300（447 caps）与 1.4.309（463 caps）均通过闭口端口转发失败、取消、权限边界（`pairing.revokeDevice`/`orchestration.dispatch` 返回 `forbidden`）、R-07 注册后邀请自动轮换、重复 `inputSequence` 幂等（`bytesWritten=0, hits=1`）、双设备并发与手机异常断连观察、嵌套 `tmux` 缩放与 SGR 滚轮 copy-mode、以及清单/终端/Chat/文件/Git RPC 探测。
 - **Android 8 与 Android 15 真环境探针（`OrcaProbeTest`）**：在 `g0-26`（Android 8.0 / API 26）与 `g0-35`（Android 15 / API 35）模拟器上均 1/1 通过，保持 `usesCleartextTraffic="false"` 且未开放手机本地监听端口。

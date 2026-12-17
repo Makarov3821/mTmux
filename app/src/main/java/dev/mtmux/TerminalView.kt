@@ -134,6 +134,7 @@ class TerminalView(
         if (token.isEmpty()) parseCallbacks.clear()
         js("setConnection(${JSONObject.quote(token)},$wideTablesAvailable)")
     }
+    fun viewOnly(enabled: Boolean) = js("setViewOnly($enabled)")
     fun resetScreen() = js("resetTerminal()")
     fun fixedGeometry(cols: Int, rows: Int) = js("if(typeof setFixedGeometry==='function') setFixedGeometry($cols,$rows)")
     fun paste(text: String, token: String) = js("pasteDraft(${JSONObject.quote(text)},${JSONObject.quote(token)})")

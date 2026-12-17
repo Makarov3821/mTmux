@@ -19,6 +19,7 @@ printf 'sdk.dir=%s\n' "$ANDROID_HOME" > local.properties
 | --- | --- |
 | `app/` | Compose screens, input, terminal WebView, previews, and server configuration |
 | `core/` | SSH, tmux commands and parsing, host trust, connection reuse, and SFTP |
+| `orca/` | Orca Mobile pairing, encrypted RPC, inventory, terminal streams, and native chat over SSH loopback channels |
 | `web/` | Source for the xterm.js bridge, document rendering, and browser tests |
 | `voice/` | X-ASR model installation, recording, and inference integration |
 | `scripts/` | Pinned asset downloads, test fixtures, APK validation, and release note generation |
@@ -58,6 +59,8 @@ npm --prefix web ci --ignore-scripts
 npm --prefix web test
 npm --prefix web run bundle
 ```
+
+The build uses esbuild-wasm to target Chromium 69 syntax for xterm and the terminal scripts. The generated files can differ in formatting from the source. The compatibility script runs only on the local terminal and wide table pages.
 
 The generated directories are `app/src/main/assets/terminal/` and `app/src/main/assets/preview/`. Commit them together with the web source changes. Browser regression checks require desktop Chromium or Chrome; set `CHROME_BIN` to specify the executable:
 

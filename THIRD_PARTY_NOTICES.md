@@ -12,6 +12,7 @@
 | xterm addon-fit | 0.10.0 | MIT | 根据 WebView 容器计算行列 |
 | marked | 18.1.2 | MIT | Markdown 渲染；https://github.com/markedjs/marked |
 | DOMPurify | 3.4.17 | MPL-2.0 OR Apache-2.0（上游双许可） | 预览 HTML 清理；https://github.com/cure53/DOMPurify |
+| esbuild-wasm | 0.25.12 | MIT | 仅构建终端脚本，不进入 APK |
 | xterm headless | 5.5.0 | MIT | 仅 Node 测试，不进入 APK |
 | playwright-core | 1.56.1 | Apache-2.0 | 仅桌面浏览器测试，不进入 APK |
 | AndroidX Activity / AppCompat / Compose / WebKit | 见 app/build.gradle.kts 与依赖树 | Apache-2.0 | 原生 UI、生命周期、应用内语言与本地资产加载 |
@@ -52,4 +53,4 @@ The standalone JVM module `:orca` adapts Mobile E2EE v2, device proofs, terminal
 stream framing and the key schedule test vector from stablyai/orca v1.4.309
 (`6c21a7f1b26fa222553c9dbaffd73342982b6369`), under the same MIT notice.
 It uses Java-WebSocket 1.6.0 (MIT), tweetnacl-java 1.1.2 (MIT),
-kotlinx-serialization-json 1.9.0 (Apache-2.0) and Bouncy Castle 1.83.
+Okio 3.12.0 (Apache-2.0), kotlinx-serialization-json 1.9.0 (Apache-2.0) and Bouncy Castle 1.83.

@@ -18,7 +18,9 @@ window.renderWideTable = (lines, columns, fontSize, theme, errorMessage, label) 
   terminal.open(grid);
   terminal.write(lines.join('\n'), () => {
     const buffer = terminal.buffer.active;
-    const boundaries = [0, ...Array.from(lines[0].matchAll(/┬/g), match => match.index), columns - 1];
+    const boundaries = [0];
+    for (let i = 0; i < lines[0].length; i++) if (lines[0][i] === '┬') boundaries.push(i);
+    boundaries.push(columns - 1);
     const valid = lines.every((text, row) => {
       const line = buffer.getLine(row);
       return line && line.translateToString(true) === text &&

@@ -1,0 +1,201 @@
+package dev.mtmux
+
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.lifecycle.Lifecycle
+import android.view.KeyEvent
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import java.io.File
+import java.util.Base64
+
+/** Only enabled for the disposable, pinned OpenSSH + orca_fixture.py environment. */
+class OrcaUiProbeTest {
+    @get:Rule val compose = createAndroidComposeRule<MainActivity>()
+
+    private fun waitFor(matcher: SemanticsMatcher) {
+        compose.waitUntil(30_000) { compose.onAllNodes(matcher).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun terminal(): TerminalView {
+        val field = MainActivity::class.java.getDeclaredField("terminalView").apply { isAccessible = true }
+        return field.get(compose.activity) as TerminalView
+    }
+
+    private fun waitForTerminalText(pattern: Regex, timeout: Long) {
+        val received = java.util.concurrent.atomic.AtomicBoolean()
+        compose.waitUntil(timeout) {
+            compose.runOnUiThread {
+                terminal().snapshot { if (pattern.containsMatchIn(it.text)) received.set(true) }
+            }
+            received.get()
+        }
+    }
+
+    private fun verifyChat(store: ServerProfiles, id: String, agent: String, session: String) {
+        val tag = "orca-$id-$session"
+        waitFor(hasTestTag(tag))
+        compose.onNodeWithTag(tag).performScrollTo().performClick()
+        compose.waitUntil(30_000) {
+            store.recent().firstOrNull()?.let { it.isChat && it.orcaHandle == session && it.orcaAgent == agent } == true
+        }
+        val draft = compose.onNodeWithTag("chat-draft")
+        assertEquals("", draft.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text)
+        draft.performTextInput("P3_WAIT")
+        waitFor(hasTestTag("chat-send") and isEnabled())
+        compose.onNodeWithTag("chat-send").performClick()
+        waitFor(hasTestTag("chat-stop") and isEnabled())
+        compose.onNodeWithTag("chat-stop").performClick()
+        waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_stopped)))
+        waitFor(hasTestTag("chat-send"))
+        draft.performTextInput("P3_UI_$agent")
+        compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+        waitFor(hasTestTag("chat-send") and isEnabled())
+        draft.assertTextContains("P3_UI_$agent")
+        compose.onNodeWithTag("chat-send").performClick()
+        waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed)))
+        compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_UI_$agent"))
+        draft.performTextInput("draft-$agent")
+        compose.onNodeWithTag("chat-back").performClick()
+        waitFor(hasTestTag("orca-recent-chat"))
+        compose.onNodeWithTag("orca-recent-chat").performScrollTo().performClick()
+        waitFor(hasTestTag("chat-send") and isEnabled())
+        compose.onNodeWithTag("chat-draft").assertTextContains("draft-$agent")
+        compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_UI_$agent"))
+        compose.onNodeWithTag("chat-back").performClick()
+    }
+
+    @Test fun pairViewTakeInputFitAndResume() {
+        fun arg(key: String) = checkNotNull(InstrumentationRegistry.getArguments().getString(key))
+        val cli = File(arg("orcaCLI"))
+        val profile = ServerProfile(name = "Orca UI", host = "127.0.0.1", port = arg("fixturePort").toInt(),
+            user = arg("fixtureUser"), path = "tmux", keyAuthentication = true,
+            enableTmux = false, enableOrca = true, orcaPort = arg("orcaPORT").toInt(),
+            orcaCliPath = cli.path, orcaDataDir = cli.parentFile!!.parentFile!!.parentFile!!.path)
+        val store = ServerProfiles(compose.activity)
+        val auth = OrcaAuthStore(compose.activity)
+        val id = profile.id
+        val success = compose.activity.getString(R.string.orca_auth_paired_ok)
+        store.save(profile, SavedCredentials(privateKey = Base64.getDecoder().decode(arg("fixtureKey"))),
+            mapOf(profile.trustEndpoint() to arg("fixtureHostKey")))
+        try {
+            compose.activityRule.scenario.recreate()
+            compose.onNodeWithTag("more-$id").performClick()
+            compose.onNodeWithTag("orca-auth-$id").performClick()
+            compose.onNodeWithTag("orca-pair-auto").performScrollTo().performClick()
+            waitFor(hasText(success))
+            assertEquals(arg("orcaID"), auth.record(id)?.runtimeId)
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            compose.waitForIdle()
+            // A changed port setting must require a new proof using the original device.
+            val paired = checkNotNull(auth.record(id))
+            store.save(profile.copy(orcaPort = 0))
+            compose.activityRule.scenario.recreate()
+            compose.onNodeWithTag("more-$id").performClick()
+            compose.onNodeWithTag("orca-auth-$id").performClick()
+            compose.onNodeWithTag("orca-verify-route").performScrollTo().performClick()
+            waitFor(hasText(success))
+            val verified = checkNotNull(auth.record(id))
+            assertEquals(paired.deviceId, verified.deviceId)
+            assertTrue(verified.authGeneration > paired.authGeneration)
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            compose.waitForIdle()
+            val chats = listOf("codex", "opencode").mapNotNull { agent ->
+                InstrumentationRegistry.getArguments().getString("chat$agent")?.let { agent to it }
+            }
+            if (chats.isNotEmpty()) {
+                for ((agent, session) in chats) verifyChat(store, id, agent, session)
+            } else {
+                val row = "orca-$id-${arg("orcaTERMINAL")}"
+                waitFor(hasTestTag(row))
+                compose.onNodeWithTag(row).performClick()
+                fun recent() = store.recent().firstOrNull { it.isOrca && it.profileId == id }
+                if (InstrumentationRegistry.getArguments().getString("orcaExpectMissingWebView") == "true") {
+                    compose.onNodeWithTag("terminal-page-error")
+                        .assertTextEquals(compose.activity.getString(R.string.web_provider_missing))
+                    assertNull(recent())
+                } else {
+                    compose.waitUntil(30_000) { recent() != null }
+                    val first = checkNotNull(recent())
+                    assertTrue(first.orcaIncarnationId.isNotBlank())
+                    assertEquals(auth.generation(id), first.orcaGeneration)
+                    compose.onNodeWithTag("terminal-tools").performClick()
+                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    for (mode in listOf("TAKE_INPUT", "PHONE_FIT", "TAKE_INPUT")) {
+                        val tag = "orca-mode-$mode"
+                        compose.onNodeWithTag(tag).performScrollTo().performClick()
+                        waitFor(hasTestTag(tag) and isSelected())
+                    }
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    compose.waitForIdle()
+                    compose.onNodeWithTag("terminal-editor").performClick()
+                    val stress = InstrumentationRegistry.getArguments().getString("orcaStress") == "true"
+                    val command = if (stress) {
+                        "printf '\\033[?1049h'; for i in {1..600}; do " +
+                            "yes '负载😀-0123456789' | head -n 2400; echo PULSE-\$i; sleep 1; done; " +
+                            "printf '\\033[?1049l'; echo UI-\$((17*13))"
+                    } else "echo UI-\$((17*13))"
+                    compose.onNodeWithTag("command-input").performTextInput(command)
+                    compose.onNodeWithTag("insert-terminal").performClick()
+                    compose.waitUntil(15_000) { compose.onAllNodesWithTag("command-input").fetchSemanticsNodes().isEmpty() }
+                    compose.onNodeWithTag("terminal-key-Enter").performClick()
+                    if (stress) {
+                        // A silent reconnect can hide dropped output behind a replacement snapshot.
+                        repeat(60) { index ->
+                            Thread.sleep(10_000)
+                            assertEquals(first.usedAt, recent()?.usedAt)
+                            compose.onNodeWithTag("terminal-key-Enter").assertIsEnabled()
+                            if (index == 0) waitForTerminalText(Regex("PULSE-[0-9]+"), 10_000)
+                            val memory = android.os.Debug.MemoryInfo()
+                            android.os.Debug.getMemoryInfo(memory)
+                            android.util.Log.i("OrcaStress", "elapsed=${(index + 1) * 10} pssKiB=${memory.totalPss}")
+                        }
+                    }
+                    val echo = Regex("UI-221")
+                    waitForTerminalText(echo, if (stress) 120_000 else 15_000)
+                    fun verifyResume(previous: Long) {
+                        compose.waitUntil(30_000) { (recent()?.usedAt ?: 0) > previous }
+                        assertEquals(first.orcaIncarnationId, recent()?.orcaIncarnationId)
+                        waitForTerminalText(echo, 15_000)
+                    }
+                    compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+                    compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+                    verifyResume(first.usedAt)
+                    if (InstrumentationRegistry.getArguments().getString("orcaRecovery") == "true") {
+                        check(android.os.Build.VERSION.SDK_INT >= 29)
+                        val beforeDrop = checkNotNull(recent()).usedAt
+                        compose.runOnUiThread {
+                            val field = MainActivity::class.java.getDeclaredField("client").apply { isAccessible = true }
+                            (field.get(compose.activity) as dev.mtmux.core.SshClient).cancel()
+                        }
+                        verifyResume(beforeDrop)
+                        val beforeReload = checkNotNull(recent()).usedAt
+                        compose.runOnUiThread {
+                            assertTrue(checkNotNull(terminal().webViewRenderProcess).terminate())
+                        }
+                        waitFor(hasTestTag("reload-terminal"))
+                        compose.onNodeWithTag("reload-terminal").performClick()
+                        verifyResume(beforeReload)
+                    }
+                    compose.onNodeWithTag("terminal-tools").performClick()
+                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                    compose.waitForIdle()
+                }
+                compose.onNodeWithTag("terminal-home").performClick()
+            }
+            compose.onNodeWithTag("more-$id").performClick()
+            compose.onNodeWithTag("orca-auth-$id").performClick()
+            compose.onNodeWithTag("orca-revoke-server").performScrollTo().performClick()
+            compose.onNodeWithTag("orca-confirm-revoke").performClick()
+            waitFor(hasText(compose.activity.getString(R.string.orca_auth_revoked_both)))
+            assertNull(auth.record(id))
+            assertFalse(store.recent().any { it.isOrca && it.profileId == id })
+        } finally {
+            store.delete(id)
+        }
+    }
+}

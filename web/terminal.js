@@ -26,6 +26,9 @@ let scrollFrame = 0;
 let fixedCols = 0;
 let fixedRows = 0;
 let panX = 0;
+let panY = 0;
+let viewOnly = false;
+window.setViewOnly = value => { viewOnly = !!value; cancelGesture(); };
 let suppressAutoReplies = false;
 function cancelGesture() {
   gesture = null;
@@ -62,16 +65,22 @@ terminal.onCursorMove(positionComposition);
 terminal.onResize(positionComposition);
 terminal.onData(data => {
   if (draftData !== null) { draftData.push(data); return; }
-  if (suppressAutoReplies) return;
+  if (suppressAutoReplies || viewOnly) return;
   if (connected) NativeTerminal.input(connectionToken, data);
 });
 terminal.onBinary(data => {
-  if (suppressAutoReplies) return;
+  if (suppressAutoReplies || viewOnly) return;
   if (connected) NativeTerminal.binaryInput(connectionToken, btoa(data));
 });
-terminal.onResize(({cols, rows}) => NativeTerminal.resize(cols, rows));
+terminal.onResize(({cols, rows}) => {
+  if (!fixedCols) NativeTerminal.resize(cols, rows);
+});
+function reportLocalSize() {
+  const size = fit.proposeDimensions();
+  if (size) NativeTerminal.resize(size.cols, size.rows);
+}
 new ResizeObserver(() => {
-  if (fixedCols > 0 && fixedRows > 0) updateVisibleArea();
+  if (fixedCols > 0 && fixedRows > 0) { updateVisibleArea(); reportLocalSize(); }
   else fit.fit();
 }).observe(document.getElementById('terminal'));
 window.receive = (base64, id, token = connectionToken) => {
@@ -97,11 +106,13 @@ window.receiveSnapshot = (base64, id, token = connectionToken) => {
 window.setFixedGeometry = (cols, rows) => {
   const c = Math.max(0, Math.floor(Number(cols) || 0));
   const r = Math.max(0, Math.floor(Number(rows) || 0));
+  if (fixedCols === c && fixedRows === r) return;
   fixedCols = c;
   fixedRows = r;
-  panX = 0;
+  panX = panY = 0;
   if (fixedCols > 0 && fixedRows > 0) {
     terminal.resize(fixedCols, fixedRows);
+    reportLocalSize();
     updateVisibleArea();
   } else {
     updateVisibleArea();
@@ -110,6 +121,7 @@ window.setFixedGeometry = (cols, rows) => {
 };
 window.setConnection = (token, tablesAvailable = false) => {
   cancelGesture();
+  viewOnly = false;
   wideTablesAvailable = tablesAvailable;
   window.showComposition('');
   connected = token !== '';
@@ -152,6 +164,7 @@ window.setFont = size => {
   terminal.options.fontSize = size;
   if (fixedCols > 0 && fixedRows > 0) {
     terminal.resize(fixedCols, fixedRows);
+    reportLocalSize();
     updateVisibleArea();
   } else {
     fit.fit();
@@ -170,7 +183,14 @@ function maxPanX() {
 function updateVisibleArea() {
   const offsetY = revealBottom ? Math.max(0, window.innerHeight - visibleHeight) : 0;
   panX = Math.max(0, Math.min(maxPanX(), panX));
-  document.getElementById('terminal').style.transform = `translate(${-panX}px, ${-offsetY}px)`;
+  const grid = terminal.element.querySelector('.xterm-screen');
+  const maxY = fixedRows ? Math.max(0, grid.clientHeight - visibleHeight) : 0;
+  panY = revealBottom ? maxY : Math.max(0, Math.min(maxY, panY));
+  // Keep the clipping viewport and touch surface stationary while moving the grid.
+  const shift = `translate(${-panX}px, ${fixedRows ? -panY : 0}px)`;
+  grid.style.transform = shift;
+  composing.style.transform = shift;
+  document.getElementById('terminal').style.transform = fixedRows ? '' : `translateY(${-offsetY}px)`;
 }
 window.setVisibleHeight = height => {
   visibleHeight = Math.max(1, Number(height) || window.innerHeight);
@@ -250,14 +270,14 @@ const fileLinks = TerminalLinks.install(terminal,screen,uri=> {
 const touchSurface = document.createElement('div');
 touchSurface.className = 'terminal-touch-surface';
 touchSurface.setAttribute('aria-hidden', 'true');
-Object.assign(touchSurface.style, {position: 'absolute', inset: '0', zIndex: '5', touchAction: 'none'});
+Object.assign(touchSurface.style, {position: 'absolute', left: '0', top: '0', right: '0', bottom: '0', zIndex: '5', touchAction: 'none'});
 terminal.element.appendChild(touchSurface);
 window.setRemoteTouch = enabled => { remoteTouch = enabled; cancelGesture(); };
 window.setScrollSensitivity = value => {
   scrollSensitivity = TerminalProtocol.normalizeScrollSpeed(value);
   cancelGesture();
 };
-function hasRemoteMouse() { return connected && remoteTouch && terminal.modes.mouseTrackingMode !== 'none'; }
+function hasRemoteMouse() { return connected && !viewOnly && remoteTouch && terminal.modes.mouseTrackingMode !== 'none'; }
 function mouse(type, x, y, button = 0) {
   screen.dispatchEvent(new MouseEvent(type, {bubbles: true, cancelable: true,
     clientX: x, clientY: y, button, buttons: type === 'mousedown' ? (button === 2 ? 2 : 1) : 0}));
@@ -324,7 +344,14 @@ container.addEventListener('touchmove', event => {
       panX += dx;
       updateVisibleArea();
     } else if (gesture.moved) {
-      const delta = gesture.lastY - current.clientY;
+      let delta = gesture.lastY - current.clientY;
+      if (fixedRows && !gesture.remote) {
+        const before = panY;
+        revealBottom = false;
+        panY += delta;
+        updateVisibleArea();
+        delta -= panY - before;
+      }
       gesture.lastY = current.clientY;
       if (delta) {
         if (gesture.direction && Math.sign(delta) !== gesture.direction) {
@@ -372,7 +399,7 @@ container.addEventListener('touchend', event => {
     mouse('mousedown', gesture.x, gesture.y, button);
     mouse('mouseup', gesture.x, gesture.y, button);
   }
-  if (gesture && !gesture.moved && gesture.token === connectionToken && connected && performance.now() - gesture.started < 550)
+  if (!viewOnly && gesture && !gesture.moved && gesture.token === connectionToken && connected && performance.now() - gesture.started < 550)
     NativeTerminal.focusInput?.();
   cancelGesture();
   event.preventDefault();

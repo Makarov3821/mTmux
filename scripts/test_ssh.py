@@ -20,16 +20,25 @@ def main():
     parser.add_argument("--core-test", action="append", help="Optional Gradle --tests filter for the loopback JVM fixture")
     parser.add_argument("--orca", action="store_true", help="Run Mobile integration against an isolated local Orca fixture")
     parser.add_argument("--orca-fixture", type=Path, help="Private fixture directory created by orca_fixture.py")
+    parser.add_argument("--orca-chat", action="store_true", help="Run only the Phase 3 Mobile chat probes")
     parser.add_argument("--second-orca", type=Path, help="Second independent fixture for concurrent JVM testing")
+    parser.add_argument("--third-orca", type=Path, help="Third independent fixture for the G1 inventory test")
+    parser.add_argument("--long-orca-idle", action="store_true", help="Keep the live terminal quiet for 75 seconds")
+    parser.add_argument("--orca-recovery", action="store_true", help="Exercise SSH drop and WebView restart on a disposable API 29+ emulator")
+    parser.add_argument("--orca-stress", action="store_true", help="Run ten minutes of output through the Android terminal")
     parser.add_argument("--probe-pty", action="store_true", help="Check fixture PTY allocation using an isolated OpenSSH client")
     parser.add_argument("--android-variant", choices=("standard", "voice"), default="standard",
                         help="Product flavor used for Android tests (default: standard)")
     options = parser.parse_args()
+    if options.orca_chat and (not options.orca_fixture or options.second_orca or options.long_orca_idle or options.orca_stress or options.orca_recovery):
+        parser.error("--orca-chat requires one --orca-fixture without terminal stress/recovery flags")
     if options.orca_fixture:
         options.orca = True
         profile = options.orca_fixture.resolve()
         profile.relative_to(Path(".tools/t").resolve())
         fixture = json.loads((profile / "fixture.json").read_text())
+        if options.orca_chat and fixture.get("chatFixture") != "loopback-codex":
+            parser.error("--orca-chat requires a disposable fixture started with --chat-codex")
         if Path(fixture["cli"]) != profile / "data/cli/bin/orca-ide":
             parser.error("Orca CLI does not belong to this fixture")
         for key, field in (("CLI", "cli"), ("PORT", "port"), ("ID", "runtime"), ("TERMINAL", "terminal")):
@@ -43,6 +52,20 @@ def main():
         secondary = options.second_orca.resolve()
         secondary.relative_to(Path(".tools/t").resolve())
         os.environ["MTMUX_ORCA_SECOND"] = str(secondary)
+    if options.third_orca:
+        if not options.second_orca:
+            parser.error("--third-orca requires --second-orca and --orca-fixture")
+        third = options.third_orca.resolve()
+        third.relative_to(Path(".tools/t").resolve())
+        if len({profile, secondary, third}) != 3:
+            parser.error("G1 requires three distinct fixture directories")
+        os.environ["MTMUX_ORCA_G1_SERVERS"] = ",".join(map(str, (profile, secondary, third)))
+    if options.long_orca_idle:
+        if not options.orca_fixture or options.android:
+            parser.error("--long-orca-idle requires --orca-fixture in JVM mode")
+        os.environ["MTMUX_ORCA_LONG_IDLE"] = "1"
+    if (options.orca_stress or options.orca_recovery) and not (options.android and options.orca_fixture):
+        parser.error("--orca-stress and --orca-recovery require --android and --orca-fixture")
     if options.orca and (options.core_test or options.test_class):
         parser.error("--orca selects its own tests")
     if options.orca:
@@ -148,8 +171,18 @@ bind -n WheelDownPane {
                         if options.test_class:
                             command.append("-Pandroid.testInstrumentationRunnerArguments.class=" + options.test_class)
                         if options.orca:
+                            tests = "dev.mtmux.OrcaProbeTest" + (",dev.mtmux.OrcaUiProbeTest" if options.orca_fixture else "")
+                            if options.orca_chat:
+                                tests = "dev.mtmux.OrcaUiProbeTest"
+                                for agent in (["codex", "opencode"] if fixture.get("openCode") else ["codex"]):
+                                    session = (profile / f"ui-{agent}.id").read_text().strip()
+                                    command.append(f"-Pandroid.testInstrumentationRunnerArguments.chat{agent}={session}")
                             command.extend(["-Pmtmux.orcaProbe=true",
-                                            "-Pandroid.testInstrumentationRunnerArguments.class=dev.mtmux.OrcaProbeTest"])
+                                            "-Pandroid.testInstrumentationRunnerArguments.class=" + tests])
+                            if options.orca_recovery:
+                                command.append("-Pandroid.testInstrumentationRunnerArguments.orcaRecovery=true")
+                            if options.orca_stress:
+                                command.append("-Pandroid.testInstrumentationRunnerArguments.orcaStress=true")
                             for name in ("CLI", "PORT", "ID", "TERMINAL"):
                                 value = env[f"MTMUX_ORCA_TEST_{name}"]
                                 command.append(f"-Pandroid.testInstrumentationRunnerArguments.orca{name}={value}")
@@ -168,6 +201,9 @@ bind -n WheelDownPane {
                     tasks = [":orca:test", "--rerun"] if options.orca else [":core:test", "--rerun-tasks"]
                     command = ["./gradlew", *tasks, "--no-daemon", "-Pkotlin.compiler.execution.strategy=in-process",
                                "--console=plain", "--max-workers=2"]
+                    if options.orca_chat:
+                        env["MTMUX_ORCA_CHAT"] = "1"
+                        command.extend(["--tests", "dev.mtmux.orca.Phase3ChatTest", "--offline"])
                     for test in options.core_test or []:
                         command.extend(["--tests", test])
                     subprocess.run(command, env=env, check=True)

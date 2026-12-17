@@ -57,7 +57,7 @@ class OrcaSessionBackend(
         try {
             _connectionState.value = BackendConnectionState.AUTHENTICATING
             val client = MobileClient(ssh, target.port, target.runtimeId)
-            val result = client.connected(target.device) { rpc ->
+            val result = client.connected(target.device, OrcaChat.readCapabilities) { rpc ->
                 _connectionState.value = BackendConnectionState.SYNCING
                 OrcaInventory.fetch(
                     rpc = rpc,
@@ -67,7 +67,8 @@ class OrcaSessionBackend(
                     now = clock()
                 )
             }
-            val conflicts = registry.recordOrcaIdentity(profileId, result.serverIdentity)
+            if (closed) return
+            val conflicts = registry.recordOrcaIdentity(profileId, result.serverIdentity, this) ?: return
             val snapshot = result.snapshot.copy(identityConflict = conflicts.isNotEmpty())
             _capabilities.value = result.capabilities
             _inventory.value = snapshot
@@ -86,6 +87,10 @@ class OrcaSessionBackend(
                 BackendConnectionState.SERVICE_UNAVAILABLE
             }
             throw error
+        } catch (error: RpcRejectedException) {
+            _connectionState.value = if (error.code == "runtime_idle_stopped")
+                BackendConnectionState.IDLE_STOPPED else BackendConnectionState.ERROR
+            throw error
         } catch (error: IOException) {
             _connectionState.value = BackendConnectionState.SERVICE_UNAVAILABLE
             throw error
@@ -103,6 +108,7 @@ class OrcaSessionBackend(
             }
             throw error
         } finally {
+            if (closed) _connectionState.value = BackendConnectionState.DISABLED
             releaseSsh(ssh, ok && !closed && ssh.isReusable())
         }
     }

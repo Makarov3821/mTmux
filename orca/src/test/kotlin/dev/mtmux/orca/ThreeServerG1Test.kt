@@ -1,6 +1,7 @@
 package dev.mtmux.orca
 
 import dev.mtmux.core.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.flow.StateFlow
@@ -81,17 +82,22 @@ class ThreeServerG1Test {
             }
 
             // Refresh all 3 OrcaSessionBackends concurrently via BackendRegistry.
+            val started = java.util.concurrent.CountDownLatch(3)
             val backends = registered.map { (slot, device) ->
                 OrcaSessionBackend(
                     profileId = slot.profileId,
                     registry = registry,
                     loadTarget = { OrcaTargetConfig(slot.profileId, slot.port, slot.runtimeId, device) },
-                    acquireSsh = { connectSsh() },
+                    acquireSsh = {
+                        started.countDown()
+                        check(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                        connectSsh()
+                    },
                     releaseSsh = { ssh, _ -> ssh.close() }
                 ).also { registry.register(it) }
             }
 
-            backends.map { backend -> async { backend.refresh() } }.awaitAll()
+            backends.map { backend -> async(Dispatchers.IO) { backend.refresh() } }.awaitAll()
 
             val snapshots = backends.map { backend ->
                 assertEquals(BackendConnectionState.READY, backend.connectionState.value)
@@ -114,7 +120,11 @@ class ThreeServerG1Test {
                 acquireSsh = { connectSsh() },
                 releaseSsh = { ssh, _ -> ssh.close() }
             ).also { registry.register(it) }
-            assertFailsWith<Exception> { failingBackend.refresh() }
+            val begin = System.nanoTime()
+            val failure = async(Dispatchers.IO) { runCatching { failingBackend.refresh() } }
+            backends.map { async(Dispatchers.IO) { it.refresh() } }.awaitAll()
+            assertTrue(failure.await().isFailure)
+            assertTrue(System.nanoTime() - begin < java.util.concurrent.TimeUnit.SECONDS.toNanos(25))
             assertEquals(BackendConnectionState.SERVICE_UNAVAILABLE, failingBackend.connectionState.value)
             // All 3 live servers remain READY and refreshable.
             backends[0].refresh()
