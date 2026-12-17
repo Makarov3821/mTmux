@@ -58,6 +58,37 @@ class OrcaUiProbeTest {
         compose.onNodeWithTag("chat-send").performClick()
         waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed)))
         compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_UI_$agent"))
+        fun send(text: String) {
+            draft.performTextInput(text)
+            waitFor(hasTestTag("chat-send") and isEnabled())
+            compose.onNodeWithTag("chat-send").performClick()
+        }
+        fun respond(option: String?) {
+            waitFor(hasTestTag("chat-request-0") and isEnabled())
+            compose.onNodeWithTag("chat-request-0").performClick()
+            if (option != null) {
+                compose.onNodeWithTag("chat-option-$option").performScrollTo().performClick()
+            } else {
+                compose.onNodeWithTag("chat-answer").performScrollTo().performTextInput("Green")
+            }
+            compose.onNodeWithTag("chat-confirm").performClick()
+            waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed)))
+        }
+        if (agent == "codex") {
+            send("P3_QUESTION")
+            respond(null)
+        }
+        send("P3_APPROVAL")
+        respond(if (agent == "codex") "accept" else "once")
+        send("P3_WAIT")
+        waitFor(hasTestTag("chat-stop") and isEnabled())
+        draft.performTextInput("P3_QUEUE_UI_$agent")
+        waitFor(hasTestTag("chat-queue") and isEnabled())
+        compose.onNodeWithTag("chat-queue").performClick()
+        waitFor(hasTestTag("chat-delivery") and hasText(compose.activity.getString(R.string.chat_queued)))
+        waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed)))
+        waitFor(hasTestTag("chat-delivery") and hasText(compose.activity.getString(R.string.chat_recorded)))
+        compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_QUEUE_UI_$agent"))
         draft.performTextInput("draft-$agent")
         compose.onNodeWithTag("chat-back").performClick()
         waitFor(hasTestTag("orca-recent-chat"))

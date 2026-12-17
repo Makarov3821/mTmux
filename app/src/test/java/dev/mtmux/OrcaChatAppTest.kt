@@ -1,9 +1,28 @@
 package dev.mtmux
 
+import dev.mtmux.orca.Delivery
 import org.junit.Assert.*
 import org.junit.Test
 
 class OrcaChatAppTest {
+    @Test fun unknownKeepsDraftAndLateQueueEvidenceCannotUndoDelivery() {
+        val draft = ChatDraft()
+        draft.operation = "op"
+        draft.pending = "op"
+        draft.text = "keep"
+        draft.reconcile("op", Delivery.UNKNOWN)
+        assertEquals("keep", draft.text)
+        draft.reconcile("old", Delivery.RECORDED)
+        assertEquals("op", draft.pending)
+        draft.reconcile("op", Delivery.QUEUED)
+        assertNull(draft.pending)
+        draft.text = "next"
+        draft.reconcile("op", Delivery.RECORDED)
+        draft.reconcile("op", Delivery.QUEUED)
+        assertEquals(Delivery.RECORDED, draft.delivery)
+        assertEquals("next", draft.text)
+    }
+
     @Test fun draftKeyTracksAllPartsOfTargetAndIgnoresDisplayTitle() {
         val task = RecentTask("p", "host", 22, "u", "tmux", "pin", null, "same", "work",
             backend = "orca-chat", orcaGeneration = 1, orcaRuntimeId = "runtime", orcaHandle = "session1",

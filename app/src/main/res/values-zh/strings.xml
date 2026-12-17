@@ -620,4 +620,22 @@
     <string name="chat_request">审批请求</string>
     <string name="chat_tool">工具</string>
     <string name="chat_notice">提示</string>
+    <string name="chat_exit">退出码 %1$d</string>
+    <string name="chat_truncated">仅显示部分输出</string>
+    <string name="chat_expired">请求已处理或已变更，正在刷新…</string>
+    <string name="chat_always">确认长期允许</string>
+    <string name="chat_submit">提交</string>
+    <string name="chat_answer_unknown">提交结果未知，请重新核对当前请求</string>
+    <string name="chat_once">仅允许本次</string>
+    <string name="chat_permanent">此选项可能允许后续操作直接执行，无需再次审批</string>
+    <string name="chat_reject">仅拒绝本次</string>
+    <string name="chat_answer">输入回答</string>
+    <string name="chat_sending">发送中…</string>
+    <string name="chat_queued">已排队 · 等待 Agent 处理</string>
+    <string name="chat_recorded">服务端已记录 · 不代表已执行</string>
+    <string name="chat_delivery_failed">发送失败</string>
+    <string name="chat_queue">排队</string>
+    <string name="chat_linked_terminal">打开关联终端</string>
+    <string name="chat_linked_chat">打开关联对话</string>
+    <string name="chat_link_changed">关联已变更，请刷新服务器清单</string>
 </resources>

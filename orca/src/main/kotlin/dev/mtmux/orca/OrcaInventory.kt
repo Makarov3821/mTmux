@@ -6,7 +6,8 @@ import kotlinx.serialization.json.*
 data class OrcaInventoryResult(
     val snapshot: InventorySnapshot,
     val capabilities: BackendCapabilities,
-    val serverIdentity: ServerIdentity
+    val serverIdentity: ServerIdentity,
+    val links: List<ChatLink> = emptyList()
 )
 
 /**
@@ -169,7 +170,8 @@ object OrcaInventory {
         return OrcaInventoryResult(
             snapshot = snapshot,
             capabilities = capabilities,
-            serverIdentity = ServerIdentity(serverPublicKey, runtimeId, hostDescriptor)
+            serverIdentity = ServerIdentity(serverPublicKey, runtimeId, hostDescriptor),
+            links = tabs?.let(ChatLink::bindings).orEmpty()
         )
     }
 

@@ -1,5 +1,7 @@
 # Orca 3A · 在 Android 上接管已有对话
 
+> 本文记录 3A 交付时的行为。后续审批、提问、队列和转写见 [3B 使用与验证](orca-phase3b.md)。
+
 2026-12-17 · [A1–A4 验收目标](../orca/roadmap.md#phase-3a-接管已有会话) · [协议验证与隔离环境](orca-phase3-validation.md)
 
 ## 使用范围

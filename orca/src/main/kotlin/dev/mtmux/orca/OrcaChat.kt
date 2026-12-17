@@ -55,7 +55,9 @@ class OrcaChat(
         internal val sessionId = Regex("[A-Za-z0-9_-]{8,128}")
         internal val readCapabilities = listOf(STRUCTURED, "agent-session.structured.registered-agents.v1",
             "agent-session.turn-item.v1", "agent-session.current-requests.v1")
-        private val capabilities = readCapabilities + "agent-session.accepted-send.v1"
+        private const val REQUESTS = "agent-session.current-requests.v1"
+        private const val QUEUE = "agent-session.queued-messages.v2"
+        private val capabilities = readCapabilities + listOf("agent-session.accepted-send.v1", QUEUE)
 
         fun operationId() = "${System.currentTimeMillis()}-${UUID.randomUUID().toString().replace("-", "")}"
     }
@@ -64,6 +66,10 @@ class OrcaChat(
     private val id = target.session
     private val journal = ChatJournal(id, previous)
     @Volatile private var online = false
+    @Volatile var supportsRequests = false
+        private set
+    @Volatile var supportsQueue = false
+        private set
     @Volatile var writable = false
         private set
     @Volatile private var publish: ((ChatHistory) -> Unit)? = null
@@ -86,6 +92,8 @@ class OrcaChat(
             }
         }.singleOrNull() ?: throw ChatTargetLost()
         if (workspace != target.workspace || tab.text("agent") != target.agent || !current()) throw ChatTargetLost()
+        supportsRequests = JsonPrimitive(REQUESTS) in caps
+        supportsQueue = JsonPrimitive(QUEUE) in caps
         return status.text("appVersion") in OrcaInventory.VERIFIED_VERSIONS &&
             JsonPrimitive("agent-session.send-recorded.v1") in caps &&
             tab["writable"] != JsonPrimitive(false)
@@ -123,6 +131,14 @@ class OrcaChat(
         }
     }
 
+    private fun MobileClient.Rpc.requests() = readRequests(id) { version, cursor ->
+        call("agentSession.currentRequests", buildJsonObject {
+            put("sessionId", id)
+            put("version", version)
+            put("cursor", cursor)
+        }).jsonObject
+    }
+
     fun watch(onHistory: (ChatHistory) -> Unit) {
         publish = onHistory
         try {
@@ -155,6 +171,14 @@ class OrcaChat(
                                 recover(old)
                             }
                         }
+                        val snapshot = checkNotNull(journal.current)
+                        if (supportsRequests && snapshot.prompts.isNotEmpty() &&
+                            (event.text("type") == "snapshot" || snapshot.prompts != old?.prompts ||
+                                snapshot.requests.isEmpty() || snapshot.requests.any { prompt ->
+                                    snapshot.items.any { it.id == prompt.id && it.revision != prompt.revision }
+                                })) {
+                            journal.reconcileRequests(client.connected(device, capabilities) { it.requests() })
+                        }
                         if (!current()) throw ChatTargetLost()
                         online = true
                         onHistory(checkNotNull(journal.current))
@@ -165,6 +189,12 @@ class OrcaChat(
             online = false
             publish = null
         }
+    }
+
+    fun linkedTerminal(origin: SessionRef): InventoryItem? {
+        if (!online || !current() || origin.stableId != id || origin.workspaceId != target.workspace ||
+            origin.agent != target.agent) return null
+        return ChatLink.resolve(client, device, origin)?.takeIf { current() && online }
     }
 
     fun loadOlder() {
@@ -186,9 +216,29 @@ class OrcaChat(
         }).jsonObject["recorded"] == JsonPrimitive(true)
     }
 
-    fun send(text: String, operation: String) {
+    fun delivery(operation: String): Delivery = client.connected(device, capabilities) { rpc ->
+        validate(rpc)
+        val page = rpc.page("tail")
+        deliveryEvidence(page)[operation] ?: when {
+            page.getValue("items").jsonArray.any { it.jsonObject.text("itemId") == "orca:$operation" } ->
+                Delivery.RECORDED
+            rpc.call("agentSession.sendRecorded", buildJsonObject {
+                put("sessionId", id)
+                put("clientMessageId", operation)
+            }).jsonObject["recorded"] == JsonPrimitive(true) -> Delivery.RECORDED
+            else -> Delivery.UNKNOWN
+        }
+    }
+
+    fun respond(prompt: ChatRequest, option: String? = null, text: String? = null) {
+        val kind = if (prompt.approval) "Approval" else "Question"
+        write("respondTo$kind", operationId(), prompt.fields(option, text), prompt)
+    }
+
+    fun send(text: String, operation: String, queue: Boolean = false) {
         require(text.isNotBlank() && text.length <= 64 * 1024)
         write("send", operation, buildJsonObject {
+            if (queue) put("delivery", "queue-if-active")
             putJsonObject("body") {
                 put("kind", "message")
                 put("role", "user")
@@ -204,7 +254,7 @@ class OrcaChat(
         write("cancel", operationId(), buildJsonObject { put("turnId", turnId) })
     }
 
-    private fun write(method: String, operation: String, fields: JsonObject) {
+    private fun write(method: String, operation: String, fields: JsonObject, prompt: ChatRequest? = null) {
         val seen = synchronized(journal) { journal.current } ?: throw ChatRefused()
         if (!online || !writable || !current()) throw ChatTargetLost()
         client.connected(device, capabilities) { rpc ->
@@ -212,17 +262,36 @@ class OrcaChat(
             // Both fields may change on the desktop while the composer is open.
             val fresh = ChatJournal(id).apply { replace(rpc.page("tail")) }.current!!
             if (fresh.epoch != seen.epoch || fresh.fence <= 0 || fresh.fence != seen.fence) throw ChatRefused()
-            if (method == "cancel") {
+            if (prompt != null) {
+                if (!supportsRequests || prompt !in seen.requests || prompt.id !in fresh.prompts ||
+                    seen.toolFor(prompt) != fresh.toolFor(prompt) ||
+                    rpc.requests().singleOrNull { it.id == prompt.id } != prompt) throw ChatRequestExpired()
+            } else if (method == "cancel") {
                 if (fresh.turnId != fields.text("turnId") || fresh.turnId != seen.turnId) throw ChatRefused()
-            } else if (fresh.working || fresh.prompts.isNotEmpty()) throw ChatRefused()
-            val request = chatOperation(method, id, fields, fresh.fence, operation)
+            } else if (fields.text("delivery") == "queue-if-active") {
+                if (!supportsQueue || !fresh.canQueue || !seen.canQueue) throw ChatRefused()
+            } else if (!fresh.canSend || !seen.canSend) throw ChatRefused()
+            val fingerprintMethod = when (prompt?.approval) {
+                true -> "respondTo:approval"
+                false -> "respondTo:question"
+                null -> method
+            }
+            val request = chatOperation(fingerprintMethod, id, fields, fresh.fence, operation)
             if (!online || !current()) throw ChatTargetLost()
             val reply = rpc.call("agentSession.$method", request).jsonObject
-            if (reply["ok"] == JsonPrimitive(false)) throw ChatRefused()
+            if (reply["ok"] == JsonPrimitive(false)) {
+                if (prompt != null) throw ChatRequestExpired()
+                throw ChatRefused()
+            }
             check(reply["ok"] == JsonPrimitive(true))
             val result = reply.getValue("value").jsonObject
             if (method == "send") {
                 check(result.text("clientMessageId") == operation)
+            } else if (prompt != null) {
+                val resolution = result.getValue("resolution").jsonObject
+                if (resolution.text("state") != "resolved" ||
+                    fields["optionId"]?.let { it != resolution["selectedOptionId"] } == true ||
+                    fields["answers"]?.let { it != resolution["answers"] } == true) throw ChatRequestExpired()
             } else if (result["cancelled"] != JsonPrimitive(true)) throw ChatRefused()
         }
     }

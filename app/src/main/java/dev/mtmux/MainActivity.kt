@@ -842,6 +842,7 @@ class MainActivity : AppCompatActivity() {
         var pendingDraft by remember { mutableStateOf<PendingDraft?>(null) }
         var draftSequence by remember { mutableLongStateOf(0L) }
         var showTools by remember { mutableStateOf(false) }
+        var linkedChat by remember(wireToken) { mutableStateOf<TaskConnection?>(null) }
         var showDetails by remember { mutableStateOf(false) }
         var copySnapshot by remember { mutableStateOf<TerminalSnapshot?>(null) }
         var wideTableJob by remember(wireToken, replyPane) { mutableStateOf<Job?>(null) }
@@ -858,7 +859,7 @@ class MainActivity : AppCompatActivity() {
         val sticky=remember(wireToken,draftScopeKey,replyPane?.identity,showConfig) {StickyKeys()}
         val keyToken=wireToken
         val keyBinding=replyPane
-        val keysEnabled=(orcaTerminal == null || orcaControlMode != OrcaControlMode.VIEW_ONLY) &&
+        val keysEnabled=linkedChat == null && (orcaTerminal == null || orcaControlMode != OrcaControlMode.VIEW_ONLY) &&
             !showConfig && keyToken.isNotEmpty() && !pastePending && !busy && preview==null &&
             wideTableJob == null && wideTable == null
         fun clearModifiers() { if(sticky.modifiers!=0) {sticky.clear(); directInput.modifiers=0; directInput.restart()} }
@@ -1100,7 +1101,11 @@ class MainActivity : AppCompatActivity() {
                         privacySettings.maskPath(task.windowName, privacyDisplay),
                         onBack = { home() },
                         onConnected = { recentTasks = profileStore.recent() },
-                        onRevoked = { clearOrcaReferences(selected.profile.id) })
+                        onRevoked = { clearOrcaReferences(selected.profile.id) },
+                        onTerminal = { next ->
+                            chatTask = null
+                            resumeAfterWebReload = TaskConnection(selected.profile, next)
+                        })
                 } else BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
                 // IME only clips the visible lower part. The WebView/grid keeps its full
                 // keyboard-free size, so focus changes cannot resize/reflow remote tmux.
@@ -1418,6 +1423,26 @@ class MainActivity : AppCompatActivity() {
                     }
                     Text(status.text.string(),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
                 }
+                linkedChat?.let { selection ->
+                    val task = checkNotNull(selection.task)
+                    Dialog(onDismissRequest = { linkedChat = null }, properties = DialogProperties(
+                        securePolicy = androidx.compose.ui.window.SecureFlagPolicy.SecureOn,
+                        usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+                        Surface(Modifier.fillMaxSize()) {
+                            OrcaChatScreen(selection.profile, task, profileStore, orcaAuthStore,
+                                chatDrafts.getOrPut(task.chatKey()) { ChatDraft() },
+                                privacySettings.label(selection.profile, privacyDisplay),
+                                privacySettings.maskPath(task.windowName, privacyDisplay),
+                                onBack = { linkedChat = null },
+                                onConnected = { recentTasks = profileStore.recent() },
+                                onRevoked = {
+                                    linkedChat = null
+                                    clearOrcaReferences(selection.profile.id)
+                                    home()
+                                })
+                        }
+                    }
+                }
                 if (showTools) {
                     AppSheet(onDismiss = { showTools = false }, floating = false) {
                         Column(Modifier.fillMaxWidth().fillMaxHeight(0.85f).padding(horizontal=8.dp)) {
@@ -1426,6 +1451,24 @@ class MainActivity : AppCompatActivity() {
                     orcaTerminal?.let { live ->
                         InsetPanel {
                             Text(stringResource(R.string.orca_mode_title), style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                            val origin = orcaTarget
+                            val active = activeProfile
+                            val connection = client
+                            if (origin != null && active != null && connection != null && !busy) {
+                                ChatLinkButton(origin, wireToken, resolve = {
+                                    val record = orcaAuthStore.record(active.id) ?: return@ChatLinkButton null
+                                    if (record.runtimeId != origin.orcaRuntimeId ||
+                                        record.verifiedRouteRevision != profileStore.orcaTargetRevision(active)) return@ChatLinkButton null
+                                    val device = orcaAuthStore.loadDevice(active.id, origin.orcaGeneration)
+                                        ?: return@ChatLinkButton null
+                                    ChatLink.resolve(MobileClient(connection, record.port, record.runtimeId), device, origin.linkOrigin())
+                                }, onOpen = { next ->
+                                    if (orcaTerminal === live && orcaAuthStore.generation(active.id) == origin.orcaGeneration) {
+                                        showTools = false
+                                        linkedChat = TaskConnection(active, next)
+                                    }
+                                })
+                            }
                             SegmentedChoice(
                                 options = if (live.writable) OrcaControlMode.entries else listOf(OrcaControlMode.VIEW_ONLY),
                                 selected = orcaControlMode,

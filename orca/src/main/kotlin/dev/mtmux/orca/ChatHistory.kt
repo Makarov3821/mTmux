@@ -15,7 +15,8 @@ internal fun chatOutcome(value: String?) = when (value) {
 enum class ChatRole { USER, ASSISTANT, QUESTION, APPROVAL, TOOL, NOTICE }
 
 data class ChatItem(
-    val id: String, val revision: Long, val sequence: Long, val role: ChatRole, val content: String
+    val id: String, val revision: Long, val sequence: Long, val role: ChatRole, val content: String,
+    val request: ChatRequest? = null, val tool: ChatTool? = null, val turn: String? = null
 )
 
 internal fun chatItem(item: JsonObject): ChatItem? {
@@ -34,7 +35,8 @@ internal fun chatItem(item: JsonObject): ChatItem? {
         else -> return null // Turns and provider metadata are not transcript text.
     }
     return ChatItem(item.getValue("itemId").jsonPrimitive.content, item.number("revision"),
-        item.number("sequence"), role, content)
+        item.number("sequence"), role, content, request(item),
+        if (role == ChatRole.TOOL) body.tool() else null, item.turnKey())
 }
 
 /** Retain display fields only. Never store provider payloads, tool inputs or full transcripts on disk. */
@@ -53,9 +55,19 @@ data class ChatHistory internal constructor(
     internal val removed: Set<String>,
     internal val working: Boolean,
     internal val prompts: List<String>,
-    internal val turn: JsonObject?
+    internal val turn: JsonObject?,
+    val requests: List<ChatRequest> = emptyList(),
+    val deliveries: Map<String, Delivery> = emptyMap()
 ) {
-    val canSend: Boolean get() = !working && prompts.isEmpty() && fence > 0
+    val canQueue: Boolean get() = working && prompts.isEmpty() && requests.isEmpty() && fence > 0
+    fun toolFor(prompt: ChatRequest): ChatTool? {
+        if (!prompt.approval || prompt.turn == null) return null
+        return items.filter { it.turn == prompt.turn }.mapNotNull { it.tool }.singleOrNull {
+            it.command != null && (it.command == prompt.detail || it.command == prompt.title)
+        }
+    }
+
+    val canSend: Boolean get() = !working && requests.isEmpty() && prompts.isEmpty() && fence > 0
     internal fun cursor() = buildJsonObject { put("epoch", epoch); put("sequence", sequence) }
 }
 
@@ -73,6 +85,13 @@ internal class ChatJournal(private val id: String, initial: ChatHistory? = null)
         val cursor = page.getValue("liveCursor").jsonObject
         check(page.text("epoch") == cursor.text("epoch"))
         current = merge(null, page, page, cursor, gap = gap)
+    }
+
+    fun reconcileRequests(requests: List<ChatRequest>) {
+        val old = checkNotNull(current)
+        val active = requests.filter { it.id in old.prompts }
+        current = old.copy(requests = active,
+            state = if (active.any { it.approval }) AgentState.AWAITING_APPROVAL else old.state)
     }
 
     fun older(page: JsonObject, expected: JsonObject) {
@@ -145,6 +164,19 @@ internal class ChatJournal(private val id: String, initial: ChatHistory? = null)
         val fence = if (older) old!!.fence else meta.text("fence")?.toLongOrNull() ?: old?.fence ?: 0
         return ChatHistory(items, state, more, System.currentTimeMillis(), gap || old?.gap == true,
             active?.text("turnId")?.takeIf { working }, cursor.getValue("epoch").jsonPrimitive.content,
-            cursor.number("sequence"), before, fence, removed, working, prompts, turn)
+            cursor.number("sequence"), before, fence, removed, working, prompts, turn,
+            old?.requests.orEmpty().filter { it.id in prompts },
+            if (older) old!!.deliveries else {
+                val evidence = old?.deliveries.orEmpty().toMutableMap()
+                if ("queuedMessages" in meta) evidence.entries.removeAll { it.value == Delivery.QUEUED }
+                evidence.putAll(deliveryEvidence(changes))
+                if (changes !== meta) evidence.putAll(deliveryEvidence(meta))
+                // Some batches only publish the promoted user row, without a queue delta.
+                for (item in items) if (item.role == ChatRole.USER && item.id.startsWith("orca:")) {
+                    val id = item.id.removePrefix("orca:")
+                    if (evidence[id] != Delivery.FAILED) evidence[id] = Delivery.RECORDED
+                }
+                evidence
+            })
     }
 }

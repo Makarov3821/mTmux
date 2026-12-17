@@ -44,7 +44,8 @@ internal fun AgentState.chatLabelRes() = when (this) {
 internal fun OrcaChatScreen(
     profile: ServerProfile, task: RecentTask, profiles: ServerProfiles, auth: OrcaAuthStore,
     draft: ChatDraft, server: String, workspace: String,
-    onBack: () -> Unit, onConnected: () -> Unit, onRevoked: () -> Unit
+    onBack: () -> Unit, onConnected: () -> Unit, onRevoked: () -> Unit,
+    onTerminal: ((RecentTask) -> Unit)? = null
 ) {
     ProtectSensitiveContent()
     val context = LocalContext.current
@@ -69,12 +70,32 @@ internal fun OrcaChatScreen(
     val live = controller.chat
     val colors = MaterialTheme.colorScheme
     val list = rememberLazyListState()
+    val operation = draft.operation
+    LaunchedEffect(live, operation, draft.delivery) {
+        if (live != null && operation != null) controller.followQueue(live, operation)
+    }
+    LaunchedEffect(live) {
+        val anchor = draft.anchor ?: return@LaunchedEffect
+        if (live != null) {
+            val index = history?.items?.asReversed()?.indexOfFirst { it.id == anchor.first } ?: -1
+            if (index >= 0) list.scrollToItem(index, anchor.second)
+            draft.anchor = null
+        }
+    }
+    DisposableEffect(list) {
+        onDispose {
+            val index = list.firstVisibleItemIndex
+            val offset = list.firstVisibleItemScrollOffset
+            val id = list.layoutInfo.visibleItemsInfo.firstOrNull { it.index == index }?.key as? String
+            draft.anchor = if (id != null && (index > 0 || offset > 0)) id to offset else null
+        }
+    }
     val reading by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 0 } }
     // Pin the newest row only while already at the bottom. Stable keys anchor readers above it.
     val newest = history?.items?.lastOrNull()?.id
     val last = remember { mutableStateOf<String?>(null) }
     if (newest != last.value) {
-        val follow = !reading
+        val follow = !reading && draft.anchor == null
         SideEffect {
             last.value = newest
             if (follow && newest != null) list.requestScrollToItem(0)
@@ -91,6 +112,12 @@ internal fun OrcaChatScreen(
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                 Text(workspace, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (onTerminal != null && live != null && !controller.writing) {
+                ChatLinkButton(task, controller.connectionToken, { live.linkedTerminal(task.linkOrigin()) }) {
+                    controller.leave()
+                    onTerminal(it)
+                }
             }
             if (live == null || controller.problem != null) {
                 AppIconButton(UiSymbol.REFRESH, stringResource(R.string.terminal_retry), controller::start,
@@ -138,13 +165,24 @@ internal fun OrcaChatScreen(
             Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Text(stringResource(R.string.chat_uncertain), Modifier.weight(1f), color = colors.error,
                     style = MaterialTheme.typography.bodySmall)
-                TextButton({ draft.pending = null }, enabled = live != null) { Text(stringResource(R.string.chat_review)) }
+                TextButton({ draft.pending = null; draft.delivery = null; draft.operation = null }, enabled = live != null) { Text(stringResource(R.string.chat_review)) }
             }
-        } else if (history?.state in setOf(AgentState.AWAITING_APPROVAL, AgentState.AWAITING_INPUT)) {
-            Text(stringResource(R.string.chat_desktop), Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.bodySmall)
+        } else draft.delivery?.let { state ->
+            Text(stringResource(when (state) {
+                Delivery.SENDING -> R.string.chat_sending
+                Delivery.QUEUED -> R.string.chat_queued
+                Delivery.RECORDED -> R.string.chat_recorded
+                Delivery.FAILED -> R.string.chat_delivery_failed
+                Delivery.UNKNOWN -> R.string.chat_uncertain
+            }), Modifier.testTag("chat-delivery").padding(horizontal = 12.dp, vertical = 3.dp),
+                style = MaterialTheme.typography.labelSmall,
+                color = if (state == Delivery.FAILED) colors.error else colors.onSurfaceVariant)
         }
-        Row(Modifier.fillMaxWidth().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (live != null && history?.state in setOf(AgentState.AWAITING_APPROVAL, AgentState.AWAITING_INPUT)) {
+            ChatRequests(controller, server, task.orcaWorktreePath.ifBlank { workspace })
+        }
+        Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            ChatDraftTools(controller) { draft.text = it }
             OutlinedTextField(draft.text, { if (it.length <= 65536) draft.text = it },
                 Modifier.weight(1f).testTag("chat-draft"), maxLines = 5,
                 readOnly = draft.pending != null || controller.problem == R.string.orca_revoked,
@@ -154,7 +192,10 @@ internal fun OrcaChatScreen(
             val enabled = live?.writable == true && !controller.writing
             if (turn != null) AppIconButton(UiSymbol.STOP, stringResource(R.string.chat_stop),
                 { controller.stop(turn) }, Modifier.testTag("chat-stop"), enabled = enabled, tone = IconTone.DANGER)
-            else AppIconButton(UiSymbol.SEND, stringResource(R.string.chat_send), controller::send,
+            if (history?.canQueue == true && live?.supportsQueue == true && draft.text.isNotBlank()) {
+                TextButton({ controller.send(queue = true) }, Modifier.testTag("chat-queue"),
+                    enabled = enabled && draft.pending == null) { Text(stringResource(R.string.chat_queue)) }
+            } else if (turn == null) AppIconButton(UiSymbol.SEND, stringResource(R.string.chat_send), { controller.send() },
                 Modifier.testTag("chat-send"), enabled = enabled && history?.canSend == true &&
                     draft.text.isNotBlank() && draft.pending == null, tone = IconTone.PROMINENT)
         }
@@ -186,6 +227,12 @@ private fun ChatMessage(row: ChatItem, agent: String) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(title, Modifier.weight(1f), color = colors.primary, style = MaterialTheme.typography.labelLarge)
             if (row.content.isNotEmpty()) ChatCopy(row.content)
+        }
+        row.tool?.let { ChatToolView(it) }
+        row.request?.let { prompt ->
+            prompt.detail?.let { SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall) } }
+            if (prompt.state != "pending") Text(prompt.chosen ?: prompt.state.orEmpty(),
+                style = MaterialTheme.typography.labelMedium, color = colors.primary)
         }
         if (row.role == ChatRole.ASSISTANT) {
             for (block in remember(row.content) { chatBlocks(row.content) }) {

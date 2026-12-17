@@ -18,6 +18,24 @@ internal class ChatDraft {
     var text by mutableStateOf("")
     var pending by mutableStateOf<String?>(null)
 
+    var operation: String? = null
+    var delivery by mutableStateOf<Delivery?>(null)
+    val answers = mutableStateMapOf<ChatRequest, String>()
+    var uncertainAnswer by mutableStateOf<ChatRequest?>(null)
+    var anchor: Pair<String, Int>? = null
+
+    fun reconcile(id: String, evidence: Delivery) {
+        if (id != operation || delivery == Delivery.FAILED ||
+            delivery == Delivery.RECORDED && evidence == Delivery.QUEUED) return
+        if (evidence == Delivery.UNKNOWN && delivery in listOf(Delivery.QUEUED, Delivery.RECORDED, Delivery.FAILED)) return
+        delivery = evidence
+        when (evidence) {
+            Delivery.QUEUED, Delivery.RECORDED -> acknowledge(id)
+            Delivery.FAILED -> pending = null
+            else -> Unit
+        }
+    }
+
     fun acknowledge(operation: String) {
         if (pending == operation) {
             pending = null
@@ -57,13 +75,15 @@ internal class OrcaChatController(
 
     private fun current(token: Long) = token == attempt && auth.generation(key.profileId) == key.generation
 
+    val connectionToken get() = if (chat != null && current(attempt)) "$attempt" else ""
+
+    fun active(token: String, prompt: ChatRequest?): Boolean =
+        token.isNotEmpty() && token == connectionToken && !writing &&
+            (if (prompt == null) draft.pending == null else prompt in history?.requests.orEmpty())
+
     fun leave() {
-        attempt++
+        invalidate()
         job?.cancel()
-        ssh?.cancel()
-        chat = null
-        writing = false
-        paging = false
     }
 
     private fun open(connection: SshClient, token: Long, previous: ChatHistory?): OrcaChat {
@@ -88,7 +108,7 @@ internal class OrcaChatController(
                 if (retry > 0) delay(500L shl (retry - 1))
                 val token = ++attempt
                 val previous = history
-                val pending = draft.pending
+                val pending = draft.operation
                 val connection = SshClient(object : PinStore {
                     override fun get(endpoint: String) = pins.getString(endpoint, null)
                 })
@@ -101,13 +121,20 @@ internal class OrcaChatController(
                             live.watch { snapshot ->
                                 val initial = first
                                 first = false
-                                val recorded = initial && pending != null && live.writable && live.recorded(pending)
+                                val receipt = if (initial && pending != null && live.writable)
+                                    live.delivery(pending) else null
                                 val saved = initial && !remembered && current(token) && runCatching {
                                     profiles.rememberTask(task.copy(usedAt = System.currentTimeMillis()))
                                 }.isSuccess
                                 scope.launch {
                                     if (!current(token)) return@launch
-                                    if (recorded) draft.acknowledge(checkNotNull(pending))
+                                    if (receipt != null) draft.reconcile(checkNotNull(pending), receipt)
+                                    draft.operation?.let { id ->
+                                        snapshot.deliveries[id]?.let { draft.reconcile(id, it) }
+                                    }
+                                    draft.answers.keys.toList().filter { it !in snapshot.requests }
+                                        .forEach { draft.answers.remove(it) }
+                                    if (draft.uncertainAnswer !in snapshot.requests) draft.uncertainAnswer = null
                                     if (saved) {
                                         remembered = true
                                         onConnected()
@@ -139,6 +166,7 @@ internal class OrcaChatController(
 
     private fun invalidate() {
         attempt++
+        if (draft.pending != null) draft.delivery = Delivery.UNKNOWN
         chat = null
         writing = false
         paging = false
@@ -150,24 +178,53 @@ internal class OrcaChatController(
         history = null
         draft.text = ""
         draft.pending = null
+        draft.answers.clear()
+        draft.uncertainAnswer = null
         if (auth.markRevoked(profile.id, key.generation, cache)) {
             profiles.forgetOrca(profile.id)
             onRevoked()
         }
     }
 
+    // Subscription batches need not include the queue. Only check while our own entry is pending.
+    suspend fun followQueue(live: OrcaChat, operation: String) {
+        val token = attempt
+        while (current(token) && draft.operation == operation && draft.delivery == Delivery.QUEUED) {
+            delay(2500)
+            try {
+                val receipt = withContext(Dispatchers.IO) { live.delivery(operation) }
+                if (current(token)) draft.reconcile(operation, receipt)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                if (current(token)) {
+                    if (error is OrcaAuthRejectedException) { leave(); revoke() } else start()
+                }
+                return
+            }
+        }
+    }
+
     fun older() = execute(paginate = true) { it.loadOlder() }
 
-    fun send() {
+    fun send(queue: Boolean = false) {
         val text = draft.text
-        if (text.isBlank() || draft.pending != null || history?.canSend != true) return
+        val allowed = if (queue) history?.canQueue == true && chat?.supportsQueue == true else history?.canSend == true
+        if (!allowed || text.isBlank() || draft.pending != null) return
         val operation = OrcaChat.operationId()
-        execute(operation = operation) { it.send(text, operation) }
+        execute(operation = operation) { it.send(text, operation, queue) }
+    }
+
+    fun answer(prompt: ChatRequest, option: String? = null) {
+        if (prompt !in history?.requests.orEmpty() || prompt == draft.uncertainAnswer) return
+        val text = if (option == null) draft.answers[prompt]?.takeIf(String::isNotBlank) ?: return else null
+        execute(prompt = prompt) { it.respond(prompt, option, text) }
     }
 
     fun stop(turn: String) = execute { it.stop(turn) }
 
-    private fun execute(paginate: Boolean = false, operation: String? = null, action: (OrcaChat) -> Unit) {
+    private fun execute(paginate: Boolean = false, operation: String? = null, prompt: ChatRequest? = null,
+                        action: (OrcaChat) -> Unit) {
         val live = chat ?: return
         if (paginate) {
             if (paging) return
@@ -175,17 +232,31 @@ internal class OrcaChatController(
         } else {
             if (writing || !live.writable) return
             writing = true
-            if (operation != null) draft.pending = operation
+            problem = null
+            if (prompt != null) draft.uncertainAnswer = prompt
+            if (operation != null) {
+                draft.operation = operation
+                draft.pending = operation
+                draft.delivery = Delivery.SENDING
+            }
         }
         val token = attempt
         scope.launch {
+            var submitted = false
             try {
                 withContext(Dispatchers.IO) { action(live) }
-                if (current(token) && operation != null) draft.acknowledge(operation)
+                submitted = true
+                if (current(token) && operation != null) {
+                    val delivery = withContext(Dispatchers.IO) { live.delivery(operation) }
+                    if (current(token)) draft.reconcile(operation, delivery)
+                }
             } catch (error: Exception) {
                 if (token != attempt || error is CancellationException) return@launch
-                if (error is ChatRefused || error is RpcRejectedException) {
-                    if (operation != null) draft.pending = null
+                if (error is ChatRequestExpired || prompt != null && (error is RpcRejectedException || error is ChatRefused)) {
+                    start()
+                    problem = R.string.chat_expired
+                } else if (!submitted && (error is ChatRefused || error is RpcRejectedException)) {
+                    if (operation != null && draft.pending == operation) draft.reconcile(operation, Delivery.FAILED)
                     problem = R.string.chat_refused
                 } else if (error is OrcaAuthRejectedException) {
                     leave()

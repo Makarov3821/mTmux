@@ -632,4 +632,22 @@
     <string name="chat_request">Approval request</string>
     <string name="chat_tool">Tool</string>
     <string name="chat_notice">Notice</string>
+    <string name="chat_exit">Exit code %1$d</string>
+    <string name="chat_truncated">Partial output</string>
+    <string name="chat_expired">This request was handled or changed. Refreshing…</string>
+    <string name="chat_always">Allow always</string>
+    <string name="chat_submit">Submit</string>
+    <string name="chat_answer_unknown">Response unconfirmed. Review the current request before trying again.</string>
+    <string name="chat_once">Allow this time only</string>
+    <string name="chat_permanent">This choice may allow future actions without asking again.</string>
+    <string name="chat_reject">Reject this time</string>
+    <string name="chat_answer">Write an answer</string>
+    <string name="chat_sending">Sending…</string>
+    <string name="chat_queued">Queued · Waiting for the agent</string>
+    <string name="chat_recorded">Recorded by server · Execution not confirmed</string>
+    <string name="chat_delivery_failed">Message failed</string>
+    <string name="chat_queue">Queue</string>
+    <string name="chat_linked_terminal">Open linked terminal</string>
+    <string name="chat_linked_chat">Open linked chat</string>
+    <string name="chat_link_changed">The link changed. Refresh the server list.</string>
 </resources>

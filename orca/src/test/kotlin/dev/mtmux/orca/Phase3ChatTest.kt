@@ -381,6 +381,51 @@ class Phase3ChatTest {
             await("same final history as independent reader") { previous.get().items == canonical }
         }
         println("3A $agent inventory, subscribe, send, stop, reconnect and continue passed")
+        open { chat ->
+            assertTrue(chat.supportsRequests && chat.supportsQueue)
+            val actions = if (agent == "codex") listOf("choice", "text", "remote", "deny", "allow")
+                else listOf("remote", "deny", "allow")
+            for (action in actions) {
+                val question = action in listOf("choice", "text")
+                chat.send(if (question) "P3_QUESTION" else "P3_APPROVAL", OrcaChat.operationId())
+                await("$agent $action request") { previous.get().requests.size == 1 }
+                val prompt = previous.get().requests.single()
+                assertEquals(!question, prompt.approval)
+                val deny = if (agent == "codex") "cancel" else "reject"
+                val allow = if (agent == "codex") "accept" else "once"
+                if (!question) {
+                    val tool = checkNotNull(previous.get().toolFor(prompt))
+                    assertTrue(tool.command!!.contains("printf P3_FIXTURE"))
+                    assertNotNull(tool.cwd)
+                }
+                when (action) {
+                    "remote" -> client.connected(other, caps) { peer ->
+                        peer.answer(id, peer.requests(id).single(), deny).accepted()
+                        assertFailsWith<ChatRequestExpired> { chat.respond(prompt, allow) }
+                    }
+                    "deny" -> chat.respond(prompt, deny)
+                    "allow" -> chat.respond(prompt, allow)
+                    "choice" -> chat.respond(prompt, "color:Blue")
+                    "text" -> chat.respond(prompt, text = "Green")
+                }
+                await("$agent $action resolved") {
+                    val history = previous.get()
+                    history.canSend && history.items.any { it.id == prompt.id && it.request?.state == "resolved" }
+                }
+                if (action == "allow") assertEquals("P3_FIXTURE", previous.get().toolFor(prompt)?.output)
+            }
+            val queued = OrcaChat.operationId()
+            chat.send("P3_WAIT", OrcaChat.operationId())
+            await("queue enabled") { previous.get().canQueue }
+            chat.send("P3_MOBILE_QUEUE", queued, queue = true)
+            assertEquals(Delivery.QUEUED, chat.delivery(queued))
+            await("queue dispatched once") {
+                val h = previous.get()
+                h.canSend && h.items.count { it.content == "P3_MOBILE_QUEUE" } == 1
+            }
+            assertEquals(Delivery.RECORDED, chat.delivery(queued))
+        }
+        println("3B $agent request, tool result, stale response and queue passed")
     }
 
     @Test fun verifyChat() {
