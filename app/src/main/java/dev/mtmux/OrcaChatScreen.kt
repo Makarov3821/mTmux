@@ -113,6 +113,7 @@ internal fun OrcaChatScreen(
                 Text(workspace, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            if (live != null) ReviewButton(live) { live.review(task.linkOrigin()) }
             if (onTerminal != null && live != null && !controller.writing) {
                 ChatLinkButton(task, controller.connectionToken, { live.linkedTerminal(task.linkOrigin()) }) {
                     controller.leave()

@@ -166,8 +166,30 @@ class MainActivity : AppCompatActivity() {
         updateCapturePolicy()
     }
 
+    private val alerts by lazy { OrcaAlerts(this, scope, ::clearOrcaReferences) }
+    private var pendingAlert by mutableStateOf<String?>(null)
+
+    private fun acceptAlert(intent: android.content.Intent) {
+        val action = intent.action ?: return
+        if (!action.startsWith(ALERT_ACTION)) return
+        val token = action.removePrefix(ALERT_ACTION)
+        if (token.matches(Regex("[0-9a-f]{64}"))) pendingAlert = token
+        intent.action = null
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        acceptAlert(intent)
+    }
+
+    override fun onStart() {
+        super.onStart()
+        alerts.start()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (savedInstanceState == null) acceptAlert(intent)
         warmConnections.setCapacity(savedSshRetention(this).capacity)
         initializeVoiceFlavor(applicationContext)
         scope.launch(Dispatchers.IO) {FilePreviewSession.cleanup(applicationContext)}
@@ -256,6 +278,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        alerts.stop()
+        pendingAlert = null
         DebugLog.event(DebugLog.Event.STOP)
         resumeOrca = !showConfig && (orcaTerminal != null || orcaRetry?.isActive == true ||
             (busy && reconnectTarget?.task?.isOrca == true))
@@ -926,6 +950,54 @@ class MainActivity : AppCompatActivity() {
                 focusManager.clearFocus(force = true); keyboard?.hide()
             } catch (_: Exception) { handedOff?.close(); status = TerminalStatus(uiText(R.string.status_credentials_unreadable)) }
         }
+        fun openItem(profile: ServerProfile, item: InventoryItem) {
+            val hostKey = pins.getString(profile.trustEndpoint(), null).orEmpty()
+            val record = orcaAuthStore.record(profile.id)
+            val chat = item.ref.kind == SessionKind.CHAT
+            val orcaTask = RecentTask(
+                profileId = profile.id,
+                host = profile.host,
+                port = profile.port,
+                user = profile.user,
+                path = profile.path,
+                hostKey = hostKey,
+                identity = null,
+                sessionName = if (chat) item.ref.chatLabel() else item.title,
+                windowName = item.subtitle ?: item.workspace?.name.orEmpty(),
+                route = profile.routeContext(),
+                backend = if (chat) "orca-chat" else "orca",
+                orcaWorkspaceId = item.ref.workspaceId.orEmpty(),
+                orcaAgent = item.ref.agent.orEmpty(),
+                orcaRuntimeId = item.ref.runtimeId.orEmpty(),
+                orcaGeneration = if (chat) item.ref.authGeneration else record?.authGeneration ?: 0L,
+                orcaHandle = item.ref.handle ?: item.ref.stableId,
+                orcaIncarnationId = item.ref.incarnationId.orEmpty(),
+                orcaWorktreePath = item.workspace?.path.orEmpty()
+            )
+            openTask(profile, orcaTask, null)
+        }
+        pendingAlert?.let { token ->
+            LaunchedEffect(token) {
+                withContext(Dispatchers.Main) {
+                    val alert = alerts.resolve(token)
+                    if (pendingAlert != token) return@withContext
+                    pendingAlert = null
+                    if (alert == null) {
+                        android.widget.Toast.makeText(this@MainActivity, R.string.orca4_expired, android.widget.Toast.LENGTH_LONG).show()
+                    } else {
+                        showTools = false
+                        linkedChat = null
+                        resumeAfterWebReload = null
+                        openItem(alert.profile, alert.item)
+                    }
+                }
+            }
+            Dialog(onDismissRequest = { pendingAlert = null }) {
+                Surface(shape = MaterialTheme.shapes.medium) {
+                    Text(stringResource(R.string.orca4_checking), Modifier.padding(24.dp))
+                }
+            }
+        }
         fun resumeTask(selection: TaskConnection) {
             if (busy || wireToken.isNotEmpty() || !terminalReady) return
             val profile = profileStore.all().firstOrNull { selection.matches(it) }
@@ -1384,32 +1456,11 @@ class MainActivity : AppCompatActivity() {
                         onPreferences = { font, speed, touch ->
                         fontSize=font;scrollSensitivity=speed;remoteTouch=touch
                         terminalView?.font(font);terminalView?.scrollSensitivity(speed);terminalView?.remoteTouch(touch)
-                    }, onOrcaCleared = ::clearOrcaReferences, onOpenOrca = { profile, item ->
-                        val hostKey = pins.getString(profile.trustEndpoint(), null).orEmpty()
-                        val record = orcaAuthStore.record(profile.id)
-                        val chat = item.ref.kind == SessionKind.CHAT
-                        val orcaTask = RecentTask(
-                            profileId = profile.id,
-                            host = profile.host,
-                            port = profile.port,
-                            user = profile.user,
-                            path = profile.path,
-                            hostKey = hostKey,
-                            identity = null,
-                            sessionName = if (chat) item.ref.chatLabel() else item.title,
-                            windowName = item.subtitle ?: item.workspace?.name.orEmpty(),
-                            route = profile.routeContext(),
-                            backend = if (chat) "orca-chat" else "orca",
-                            orcaWorkspaceId = item.ref.workspaceId.orEmpty(),
-                            orcaAgent = item.ref.agent.orEmpty(),
-                            orcaRuntimeId = item.ref.runtimeId.orEmpty(),
-                            orcaGeneration = if (chat) item.ref.authGeneration else record?.authGeneration ?: 0L,
-                            orcaHandle = item.ref.handle ?: item.ref.stableId,
-                            orcaIncarnationId = item.ref.incarnationId.orEmpty(),
-                            orcaWorktreePath = item.workspace?.path.orEmpty()
-                        )
-                        openTask(profile, orcaTask, null)
-                    })
+                    }, onOrcaCleared = ::clearOrcaReferences, onOpenOrca = ::openItem,
+                        reminders = { OrcaInbox(alerts, privacyDisplay) { pendingAlert = it } },
+                        reminderSetting = { profile, ready ->
+                            if (ready || alerts.enabled(profile.id)) OrcaAlertSetting(alerts, profile)
+                        })
                 }
                 if (showDetails) ProtectSensitiveContent()
                 if (showDetails) AppDialog(onDismiss={showDetails=false},properties=protectedDialogProperties,title=stringResource(R.string.terminal_details_title),
@@ -1455,6 +1506,16 @@ class MainActivity : AppCompatActivity() {
                             val active = activeProfile
                             val connection = client
                             if (origin != null && active != null && connection != null && !busy) {
+                                if (origin.orcaWorkspaceId.isNotBlank()) ReviewButton(live, labeled = true) {
+                                    val record = checkNotNull(orcaAuthStore.record(active.id))
+                                    check(record.runtimeId == origin.orcaRuntimeId && !record.revoked &&
+                                        record.verifiedRouteRevision == profileStore.orcaTargetRevision(active))
+                                    val device = checkNotNull(orcaAuthStore.loadDevice(active.id, origin.orcaGeneration))
+                                    OrcaReview(MobileClient(connection, record.port, record.runtimeId), device, origin.linkOrigin()) {
+                                        orcaTerminal === live && orcaAuthStore.record(active.id) == record &&
+                                            record.verifiedRouteRevision == profileStore.orcaTargetRevision(active)
+                                    }
+                                }
                                 ChatLinkButton(origin, wireToken, resolve = {
                                     val record = orcaAuthStore.record(active.id) ?: return@ChatLinkButton null
                                     if (record.runtimeId != origin.orcaRuntimeId ||

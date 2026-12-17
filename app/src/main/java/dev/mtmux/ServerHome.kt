@@ -63,7 +63,9 @@ private class HomeRefresh {
                           onPreferences: (Int,Float,Boolean) -> Unit,
                           appearance: AppAppearance, onAppearance: (AppAppearance) -> Unit, palette: AppPalette, onPalette: (AppPalette) -> Unit,
                           onOrcaCleared: (String) -> Unit = {},
-                          onOpenOrca: (ServerProfile, InventoryItem) -> Unit = { _, _ -> }) {
+                          onOpenOrca: (ServerProfile, InventoryItem) -> Unit = { _, _ -> },
+                          reminders: @Composable () -> Unit = {},
+                          reminderSetting: @Composable (ServerProfile, Boolean) -> Unit = { _, _ -> }) {
     val context = LocalContext.current
     val privacySettings = remember { PrivacyDisplay(context) }
     val store = remember { ServerProfiles(context) }; val cache = remember { ServerCache(context) }
@@ -661,6 +663,7 @@ private class HomeRefresh {
                     // Search is local and does not trigger discovery. Expanded search results
                     // never overwrite saved folder/server collapse preferences.
                     val search = query.trim()
+                    reminders()
                     val recent = store.recent()
                     if (search.isEmpty() && statusFilter == "all") {
                         recent.firstOrNull { it.isChat }?.let { chat ->
@@ -829,6 +832,8 @@ private class HomeRefresh {
                                         HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                         Text(stringResource(R.string.orca_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.primary)
                                     }
+                                    reminderSetting(profile, !orcaState.identityConflict &&
+                                        orcaState.state == BackendConnectionState.READY)
                                     if (orcaState.identityConflict) {
                                         NoticeStrip(stringResource(R.string.orca_identity_conflict), Tone.DANGER, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
                                     }
