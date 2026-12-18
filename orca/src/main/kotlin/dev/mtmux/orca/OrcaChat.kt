@@ -20,7 +20,7 @@ private fun canonical(element: JsonElement): JsonElement = when (element) {
     else -> element
 }
 
-internal fun chatOperation(method: String, id: String, fields: JsonObject, fence: Long, operation: String): JsonObject {
+internal fun chatOperation(method: String, id: String, fields: JsonObject, fence: Long?, operation: String): JsonObject {
     val input = buildJsonObject {
         put("method", "agentSession.$method")
         put("sessionId", id)
@@ -70,6 +70,12 @@ class OrcaChat(
         private set
     @Volatile var supportsQueue = false
         private set
+    @Volatile var supportsAttachments = false
+        private set
+    @Volatile var supportsRename = false
+        private set
+    @Volatile var supportsDelete = false
+        private set
     @Volatile var writable = false
         private set
     @Volatile private var publish: ((ChatHistory) -> Unit)? = null
@@ -94,6 +100,9 @@ class OrcaChat(
         if (workspace != target.workspace || tab.text("agent") != target.agent || !current()) throw ChatTargetLost()
         supportsRequests = JsonPrimitive(REQUESTS) in caps
         supportsQueue = JsonPrimitive(QUEUE) in caps
+        supportsAttachments = JsonPrimitive("agent-session.attachments.phone.v1") in caps
+        supportsRename = JsonPrimitive("agent-session.rename.phone.v1") in caps
+        supportsDelete = JsonPrimitive("agent-session.delete.phone.v1") in caps
         return status.text("appVersion") in OrcaInventory.VERIFIED_VERSIONS &&
             JsonPrimitive("agent-session.send-recorded.v1") in caps &&
             tab["writable"] != JsonPrimitive(false)
@@ -232,18 +241,53 @@ class OrcaChat(
         write("respondTo$kind", operationId(), prompt.fields(option, text), prompt)
     }
 
-    fun send(text: String, operation: String, queue: Boolean = false) {
-        require(text.isNotBlank() && text.length <= 64 * 1024)
+    fun send(text: String, operation: String, queue: Boolean = false, attachment: ChatAttachment? = null,
+             progress: (Long) -> Unit = {}) {
+        require((text.isNotBlank() || attachment != null) && text.length <= 64 * 1024)
+        val stored = attachment?.let {
+            if (!online || !current() || !writable || queue) throw ChatRefused()
+            try {
+                client.connected(device, capabilities) { rpc ->
+                    if (!validate(rpc) || !supportsAttachments) throw ChatRefused()
+                    it.upload(rpc, device.id, target, { online && current() }, progress)
+                }
+            } catch (error: Exception) {
+                if (error is OrcaAuthRejectedException || error is ChatTargetLost || error is ChatRefused) throw error
+                throw ChatUploadFailed()
+            }
+        }
         write("send", operation, buildJsonObject {
             if (queue) put("delivery", "queue-if-active")
-            putJsonObject("body") {
-                put("kind", "message")
-                put("role", "user")
-                putJsonArray("blocks") {
-                    addJsonObject { put("type", "text"); put("text", text) }
-                }
-            }
+            put("body", messageBody(text, stored))
         })
+    }
+
+    fun rename(name: String) {
+        require(name.isNotBlank() && name.length <= 160 && name.none(Char::isISOControl))
+        manage(name)
+    }
+
+    fun delete() = manage(null)
+
+    private fun manage(name: String?) {
+        val seen = synchronized(journal) { journal.current } ?: throw ChatRefused()
+        if (!online || !writable || !current()) throw ChatTargetLost()
+        client.connected(device, capabilities) { rpc ->
+            if (!validate(rpc) || !(if (name == null) supportsDelete else supportsRename)) throw ChatRefused()
+            val page = rpc.page("tail")
+            val fresh = ChatJournal(id).apply { replace(page) }.current!!
+            if (fresh.epoch != seen.epoch || fresh.fence != seen.fence || !fresh.canSend ||
+                !seen.canSend || fresh.sequence != seen.sequence ||
+                (page["queuedMessages"] as? JsonArray).orEmpty().isNotEmpty()) throw ChatRefused()
+            if (!online || !current()) throw ChatTargetLost()
+            val result = rpc.call(if (name == null) "agentSession.delete" else "agentSession.rename", buildJsonObject {
+                put("sessionId", id)
+                if (name != null) put("name", name)
+            }).jsonObject
+            if (name == null) {
+                if (result.text("outcome") != "deleted") throw ChatRefused()
+            } else if (result["applied"] != JsonPrimitive(true) || result.text("name") != name) throw ChatRefused()
+        }
     }
 
     fun stop(turnId: String) {

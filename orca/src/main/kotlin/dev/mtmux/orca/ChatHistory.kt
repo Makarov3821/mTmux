@@ -16,16 +16,25 @@ enum class ChatRole { USER, ASSISTANT, QUESTION, APPROVAL, TOOL, NOTICE }
 
 data class ChatItem(
     val id: String, val revision: Long, val sequence: Long, val role: ChatRole, val content: String,
-    val request: ChatRequest? = null, val tool: ChatTool? = null, val turn: String? = null
+    val request: ChatRequest? = null, val tool: ChatTool? = null, val turn: String? = null,
+    val attachments: List<String> = emptyList()
 )
 
 internal fun chatItem(item: JsonObject): ChatItem? {
     val body = item.getValue("body").jsonObject
+    val attachments = mutableListOf<String>()
     val (role, content) = when (body.text("kind")) {
         "message" -> {
             val role = if (body.text("role") == "user") ChatRole.USER else ChatRole.ASSISTANT
             role to body.getValue("blocks").jsonArray.mapNotNull { block ->
-                block.jsonObject.takeIf { it.text("type") == "text" }?.text("text")
+                val part = block.jsonObject
+                if (role == ChatRole.USER && part.text("type") == "image-ref") {
+                    val file = part.text("path")?.replace('\\', '/')?.substringAfterLast('/')
+                    attachments += file ?: part.text("alt").orEmpty()
+                }
+                part.takeIf { it.text("type") == "text" }?.text("text")?.let { text ->
+                    if (role == ChatRole.USER) documentText(text, attachments) else text
+                }
             }.joinToString("\n")
         }
         "approval" -> ChatRole.APPROVAL to body.text("title").orEmpty()
@@ -36,7 +45,7 @@ internal fun chatItem(item: JsonObject): ChatItem? {
     }
     return ChatItem(item.getValue("itemId").jsonPrimitive.content, item.number("revision"),
         item.number("sequence"), role, content, request(item),
-        if (role == ChatRole.TOOL) body.tool() else null, item.turnKey())
+        if (role == ChatRole.TOOL) body.tool() else null, item.turnKey(), attachments)
 }
 
 /** Retain display fields only. Never store provider payloads, tool inputs or full transcripts on disk. */
