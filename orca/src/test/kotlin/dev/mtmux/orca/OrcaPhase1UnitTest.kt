@@ -52,6 +52,34 @@ class OrcaPhase1UnitTest {
         assertEquals(AgentState.RUNNING, states.getValue("a").first)
     }
 
+    @Test fun terminalAgentUsesReportedIdentityAndOnlyUnambiguousRootPanes() {
+        val terminals = json("""{"terminals":[
+            {"handle":"a","tabId":"t","leafId":"1","agentIdentity":"codex"},
+            {"handle":"b","tabId":"t","leafId":"2"},
+            {"handle":"c","tabId":"t","leafId":"3"},
+            {"handle":"d","tabId":"t","leafId":"4"},
+            {"handle":"e","tabId":"t","leafId":"4"},
+            {"handle":"f","tabId":"t","leafId":"5"},
+            {"handle":"g","tabId":"t","leafId":"6"}]}""").getValue("terminals").jsonArray
+        val ps = json("""{"worktrees":[{"agents":[
+            {"paneKey":"t:1","agentType":"claude"},{"paneKey":"t:2","agentType":"opencode"},
+            {"paneKey":"t:2","parentPaneKey":"t:1","agentType":"codex"},
+            {"paneKey":"t:4","agentType":"codex"},{"paneKey":"t:5","agentType":"claude"}]}]}""")
+        val agents = json("""{"agents":[{"paneKey":"t:3","agent":"kiro","kind":"terminal"},
+            {"paneKey":"t:5","agent":"codex"},{"paneKey":"t:6","kind":"chat","agent":"claude"}]}""")
+        assertEquals(mapOf("a" to "codex", "b" to "opencode", "c" to "kiro"),
+            OrcaInventory.terminalAgents(terminals, ps, agents))
+    }
+
+    @Test fun repoNameFillsMissingProjectWithoutChangingTheWorkspaceBinding() {
+        val work = json("""{"worktrees":[{"id":"w","path":"/repo/review","displayName":"review"}]}""")
+        val ps = json("""{"worktrees":[{"worktreeId":"w","repoId":"r","repo":"atlas","branch":"refs/heads/fix"}]}""")
+        val result = OrcaInventory.parseWorkspaces(work, null, json("{}"), "rt", ps).single()
+        assertEquals("atlas", result.projectName)
+        assertEquals("refs/heads/fix", result.branch)
+        assertEquals("/repo/review", result.path)
+    }
+
     @Test fun parseRuntimeTransportsDistinguishesLoopbackFromWideBind() {
         val loopbackJson = """{"transports":[{"kind":"unix","endpoint":"/tmp/a.sock"},{"kind":"websocket","endpoint":"ws://127.0.0.1:27851"}]}"""
         assertEquals(27851 to true, OrcaDiscovery.parseRuntimeTransports(loopbackJson))

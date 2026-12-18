@@ -90,9 +90,11 @@ object OrcaInventory {
         } }
         val agentsJson = optional { rpc.call("agent.list") }
 
-        val workspaces = parseWorkspaces(worktreesJson, projectsJson, terminalsJson, runtimeId)
+        val workspaces = parseWorkspaces(worktreesJson, projectsJson, terminalsJson, runtimeId, psJson)
         val workspaceById = workspaces.associateBy { it.id }
-        val stateByHandle = parseStates(psJson, agentsJson, terminalsJson.getValue("terminals").jsonArray)
+        val terminalRows = terminalsJson.getValue("terminals").jsonArray
+        val stateByHandle = parseStates(psJson, agentsJson, terminalRows)
+        val terminalAgents = terminalAgents(terminalRows, psJson, agentsJson)
 
         val terminals = (terminalsJson["terminals"] as? JsonArray).orEmpty().mapNotNull { el ->
             val obj = el as? JsonObject ?: return@mapNotNull null
@@ -130,7 +132,8 @@ object OrcaInventory {
                     incarnationId = incarnationId,
                     ptyId = ptyId,
                     tabId = tabId,
-                    leafId = leafId
+                    leafId = leafId,
+                    agent = terminalAgents[handle]
                 ),
                 title = title,
                 subtitle = subtitle,
@@ -236,9 +239,12 @@ object OrcaInventory {
         worktreesJson: JsonElement?,
         projectsJson: JsonElement?,
         terminalsJson: JsonObject,
-        runtimeId: String
+        runtimeId: String,
+        psJson: JsonElement? = null
     ): List<WorkspaceRef> {
         val map = linkedMapOf<String, WorkspaceRef>()
+        val summaries = ((psJson as? JsonObject)?.get("worktrees") as? JsonArray).orEmpty()
+            .filterIsInstance<JsonObject>().groupBy { it.text("worktreeId") }
 
         val projects = (projectsJson as? JsonObject)?.get("projects") as? JsonArray
         val projectNames = mutableMapOf<String, String>()
@@ -259,18 +265,20 @@ object OrcaInventory {
             val path = (obj["path"] as? JsonPrimitive)?.contentOrNull
                 ?: (obj["worktreePath"] as? JsonPrimitive)?.contentOrNull
                 ?: ""
+            val summary = summaries[id]?.singleOrNull()
             val name = (obj["displayName"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: summary?.text("displayName")?.takeIf { it.isNotBlank() }
                 ?: (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
                 ?: path.trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
                 ?: id
-            val projectId = (obj["projectId"] as? JsonPrimitive)?.contentOrNull
-                ?: repoProjects[obj["repoId"]?.jsonPrimitive?.contentOrNull]?.singleOrNull()
-            val branch = (obj["branch"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+            val repo = obj.text("repoId") ?: summary?.text("repoId")
+            val projectId = obj.text("projectId") ?: repoProjects[repo]?.singleOrNull()
+            val branch = (obj.text("branch") ?: summary?.text("branch"))?.takeIf { it.isNotBlank() }
             val execId = ((obj["executionHostId"] ?: obj["hostId"]) as? JsonPrimitive)?.contentOrNull.orEmpty()
             map[id] = WorkspaceRef(
                 id = id,
                 projectId = projectId,
-                projectName = projectNames[projectId],
+                projectName = projectNames[projectId]?.takeIf { it.isNotBlank() } ?: summary?.text("repo"),
                 name = name,
                 path = path,
                 branch = branch,
@@ -304,6 +312,37 @@ object OrcaInventory {
         return map.values.toList()
     }
 
+    private fun paneHandles(terminals: JsonArray) = terminals.mapNotNull { el ->
+        val term = el as? JsonObject ?: return@mapNotNull null
+        val tab = term["tabId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val leaf = term["leafId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        "$tab:$leaf" to (term["handle"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null)
+    }.groupBy({ it.first }, { it.second }).mapValues { it.value.singleOrNull() }
+
+    // Only join top-level terminal agents. Subagents and chats can share a parent pane.
+    internal fun terminalAgents(terminals: JsonArray, ps: JsonElement?, agents: JsonElement?): Map<String, String> {
+        val byPane = paneHandles(terminals)
+        val matches = mutableMapOf<String, MutableSet<String>>()
+        fun collect(rows: JsonElement?, key: String) {
+            for (row in (rows as? JsonArray).orEmpty().filterIsInstance<JsonObject>()) {
+                if (row.text("parentPaneKey") != null || row.text("kind") == "chat") continue
+                val handle = row.text("terminalHandle") ?: byPane[row.text("paneKey")] ?: continue
+                val agent = row.text(key)?.takeIf(OrcaChat.agentId::matches) ?: continue
+                matches.getOrPut(handle) { mutableSetOf() }.add(agent)
+            }
+        }
+        ((ps as? JsonObject)?.get("worktrees") as? JsonArray).orEmpty().forEach {
+            collect((it as? JsonObject)?.get("agents"), "agentType")
+        }
+        collect((agents as? JsonObject)?.get("agents"), "agent")
+        return terminals.filterIsInstance<JsonObject>().mapNotNull { row ->
+            val handle = row.text("handle") ?: return@mapNotNull null
+            val agent = row.text("agentIdentity")?.takeIf(OrcaChat.agentId::matches)
+                ?: matches[handle]?.singleOrNull() ?: return@mapNotNull null
+            handle to agent
+        }.toMap()
+    }
+
     internal fun parseStates(
         psJson: JsonElement?,
         agentsJson: JsonElement?,
@@ -311,12 +350,7 @@ object OrcaInventory {
     ): Map<String, Pair<AgentState, String?>> {
         val result = linkedMapOf<String, Pair<AgentState, String?>>()
 
-        val byPane = terminals.mapNotNull { el ->
-            val term = el as? JsonObject ?: return@mapNotNull null
-            val tab = term["tabId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            val leaf = term["leafId"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-            "$tab:$leaf" to (term["handle"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null)
-        }.groupBy({ it.first }, { it.second }).mapValues { it.value.singleOrNull() }
+        val byPane = paneHandles(terminals)
 
         fun inspectObject(obj: JsonObject) {
             val handle = (obj["terminalHandle"] as? JsonPrimitive)?.contentOrNull
