@@ -603,7 +603,6 @@
     <string name="orca_cached">Cached inventory · refresh pending</string>
     <string name="orca_partial">Partial inventory · refresh to retry</string>
     <string name="chat_recent">Resume %1$s · %2$s</string>
-    <string name="chat_badge">Chat · %1$s</string>
     <string name="chat_running">Running</string>
     <string name="chat_idle">Idle</string>
     <string name="chat_input">Waiting for input</string>
@@ -724,4 +723,9 @@
     <string name="chat_cli_missing">This agent is not installed on the server. Choose another agent.</string>
     <string name="chat_sign_in">Sign in to this agent on the server, then retry.</string>
     <string name="chat_option_changed">Could not confirm the selected model or settings. Reload the options and try again.</string>
+    <string name="orca_session_details">Session details</string>
+    <string name="orca_other_project">Other</string>
+    <string name="orca_default_tree">Default</string>
+    <string name="orca_terminal_kind">Terminal</string>
+    <string name="orca_chat_kind">Chat</string>
 </resources>

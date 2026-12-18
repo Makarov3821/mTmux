@@ -591,7 +591,6 @@
     <string name="orca_cached">缓存清单 · 等待刷新</string>
     <string name="orca_partial">清单不完整，请刷新</string>
     <string name="chat_recent">继续 %1$s · %2$s</string>
-    <string name="chat_badge">对话 · %1$s</string>
     <string name="chat_running">运行中</string>
     <string name="chat_idle">空闲</string>
     <string name="chat_input">等待输入</string>
@@ -712,4 +711,9 @@
     <string name="chat_cli_missing">服务器未安装此智能体，请选择其他智能体。</string>
     <string name="chat_sign_in">请先在服务器上登录此智能体，再重试。</string>
     <string name="chat_option_changed">无法确认所选模型或启动选项，请重新加载后再试。</string>
+    <string name="orca_session_details">会话详情</string>
+    <string name="orca_other_project">其他</string>
+    <string name="orca_default_tree">默认</string>
+    <string name="orca_terminal_kind">终端</string>
+    <string name="orca_chat_kind">对话</string>
 </resources>

@@ -46,10 +46,6 @@ private data class OrcaRow(val snapshot: InventorySnapshot? = null, val state: B
 private fun OrcaRow.isFresh(now: Long) = state == BackendConnectionState.READY && error == null &&
     snapshot != null && !AutomaticRefreshPolicy.intervalElapsed(snapshot.updatedAt, maxOf(now, snapshot.updatedAt))
 
-private fun InventoryItem.matchesOrcaSearch(query: String): Boolean =
-    listOfNotNull(title, subtitle, ref.agent, workspace?.name, workspace?.projectName, workspace?.branch)
-        .any { it.contains(query, ignoreCase = true) }
-
 private data class PendingHomeRefresh(val profile: ServerProfile, val automatic: Boolean, val verifyFingerprint: Boolean, val forceInterval: Boolean)
 
 private class HomeRefresh {
@@ -624,6 +620,14 @@ private class HomeRefresh {
                     }
                 }
                 val summaryOrca = orcaRows.toMap()
+                val noProject = stringResource(R.string.orca_other_project)
+                val noTree = stringResource(R.string.orca_default_tree)
+                val terminal = stringResource(R.string.orca_terminal_kind)
+                val orcaLines = remember(summaryOrca, noProject, noTree, terminal) {
+                    summaryOrca.mapValues { (_, row) ->
+                        orcaHomeLines(row.snapshot?.items.orEmpty(), noProject, noTree, terminal)
+                    }
+                }
                 // Same rule as the card dots: a fresh snapshot is stamped after the last minute tick,
                 // so the clock must be re-read when any snapshot changes, or new readings count as gray.
                 val summaryNow = remember(statusClock, summaryRows.map { it.snapshot }) { System.currentTimeMillis() }
@@ -684,8 +688,15 @@ private class HomeRefresh {
                                     modifier = Modifier.testTag("orca-recent-chat")) {
                                     AppIcon(UiSymbol.CLOCK, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(8.dp))
+                                    val current = orcaLines[profile.id]?.firstOrNull { line ->
+                                        val ref = line.item.ref
+                                        ref.kind == SessionKind.CHAT && ref.stableId == chat.orcaHandle &&
+                                            ref.runtimeId == chat.orcaRuntimeId && ref.authGeneration == chat.orcaGeneration
+                                    }
+                                    val label = current?.let { listOfNotNull(it.project, it.compactTree, it.agent, it.number)
+                                        .joinToString(" · ") } ?: chat.orcaAgent.orcaAgentName()
                                     Text(stringResource(R.string.chat_recent, privacySettings.label(profile, privacyDisplay),
-                                        chat.sessionName), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        label), maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
                                 }
                             }
                         }
@@ -702,7 +713,7 @@ private class HomeRefresh {
                             val tmuxRow = rows[profile.id] ?: HomeRow(if (profile.enableTmux) cache.read(profile) else null)
                             val matchesText = search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
                                 tmuxRow.snapshot?.tasks?.any { it.matchesSearch(search) } == true ||
-                                orcaRow?.snapshot?.items?.any { it.matchesOrcaSearch(search) } == true
+                                orcaLines[profile.id]?.any { it.matchesOrcaSearch(search) } == true
                             val freshItems = orcaRow?.takeIf { it.isFresh(statusClock) }?.snapshot?.items.orEmpty()
                             val matchesFilter = when (statusFilter) {
                                 "all" -> true
@@ -875,7 +886,7 @@ private class HomeRefresh {
                                         Text(stringResource(if (orcaState.snapshot.complete) R.string.orca_cached else R.string.orca_partial),
                                             Modifier.padding(horizontal=16.dp), style=MaterialTheme.typography.labelSmall)
                                     }
-                                    val orcaItems = orcaState.snapshot?.items.orEmpty().filter { item ->
+                                    val orcaItems = orcaLines[profile.id].orEmpty().filter { item ->
                                         search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
                                             item.matchesOrcaSearch(search)
                                     }
@@ -883,44 +894,8 @@ private class HomeRefresh {
                                         HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                         Text(stringResource(R.string.orca_no_sessions), Modifier.padding(horizontal=16.dp, vertical=14.dp), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
-                                    val groupedOrca = if (projectView) orcaItems.groupBy { it.workspace?.projectId to it.ref.workspaceId } else mapOf((null to null) to orcaItems)
-                                    groupedOrca.forEach { (_, items) ->
-                                        val ws = items.firstOrNull()?.workspace
-                                        val wsName = listOfNotNull(ws?.projectName, ws?.name, ws?.branch).distinct().joinToString(" · ")
-                                        if (projectView && wsName.isNotEmpty()) {
-                                            HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                            Text(privacySettings.maskPath(wsName, privacyDisplay), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                        items.forEach { item ->
-                                            val chat = item.ref.kind == SessionKind.CHAT
-                                            HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                            Row(
-                                                Modifier.fillMaxWidth().heightIn(min=46.dp)
-                                                    .clickable(enabled = (chat || orcaState.canAttach) && !item.orphaned && item.ref.executionHost?.isLocalServer == true) { onOpenOrca(profile, item) }
-                                                    .testTag("orca-${profile.id}-${item.ref.handle ?: item.ref.stableId}")
-                                                    .padding(start=16.dp, end=12.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                TaskStatusDot(if (!stale && orcaState.error == null) item.state.toTaskState() else TaskState.UNKNOWN, "orca-status-${profile.id}-${item.ref.stableId}")
-                                                Column(Modifier.weight(1f)) {
-                                                    Text(if (chat && privacyDisplay) item.ref.chatLabel() else item.title, color=MaterialTheme.colorScheme.onSurface, style=MaterialTheme.typography.bodyMedium.copy(fontWeight=FontWeight.Medium), maxLines=1, overflow=TextOverflow.Ellipsis)
-                                                    item.subtitle?.let { sub ->
-                                                        Text(privacySettings.maskPath(sub, privacyDisplay), style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant, maxLines=1, overflow=TextOverflow.Ellipsis)
-                                                    }
-                                                }
-                                                if (chat) {
-                                                    val state = if (stale || orcaState.error != null) AgentState.UNKNOWN else item.state
-                                                    Text(stringResource(R.string.chat_badge, stringResource(state.chatLabelRes())),
-                                                        style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                                }
-                                                if (item.orphaned || item.ref.executionHost?.isLocalServer != true || !item.writable) {
-                                                    Text(stringResource(if (item.orphaned || item.ref.executionHost?.isLocalServer != true)
-                                                        R.string.orca_unavailable else R.string.orca_mode_view), style=MaterialTheme.typography.labelSmall)
-                                                }
-                                                AppIcon(UiSymbol.NEXT, modifier=Modifier.size(16.dp), tint=MaterialTheme.colorScheme.onSurfaceVariant)
-                                            }
-                                        }
-                                    }
+                                    OrcaHomeList(orcaItems, projectView, !stale && orcaState.error == null,
+                                        orcaState.canAttach, privacyDisplay) { onOpenOrca(profile, it) }
                                 }
                             }
                         }
@@ -1059,7 +1034,7 @@ private class HomeRefresh {
         onTrust={pins.edit().putString(item.endpoint,item.key).apply();trust=null;refresh(profile)}) }
 }
 
-@Composable private fun TaskStatusDot(state: TaskState, tag: String) {
+@Composable internal fun TaskStatusDot(state: TaskState, tag: String, spaceAfter: Boolean = true) {
     val color=when(state) {
         TaskState.ATTENTION -> StatusColors.attention()
         TaskState.RUNNING -> StatusColors.running()
@@ -1068,7 +1043,7 @@ private class HomeRefresh {
     }
     val stateLabel=stringResource(R.string.task_state_description, stringResource(state.text()))
     TaskStateDot(color,ring=state==TaskState.ATTENTION,modifier=Modifier.semantics {contentDescription=stateLabel}.testTag(tag))
-    Spacer(Modifier.width(10.dp))
+    if (spaceAfter) Spacer(Modifier.width(10.dp))
 }
 
 @Composable private fun SummaryChip(text: String, color: Color, emphasized: Boolean) {
@@ -1114,7 +1089,7 @@ private fun ServerCreateMenu(
                 HorizontalDivider()
             }
             DropdownMenuItem(text = { Text(stringResource(R.string.chat_start_new)) },
-                leadingIcon = { AppIcon(UiSymbol.SPARKLE) }, enabled = ready && row.canStartChat,
+                leadingIcon = { AppIcon(UiSymbol.CHAT) }, enabled = ready && row.canStartChat,
                 modifier = Modifier.testTag("new-chat-${profile.id}"), onClick = { expanded = false; onChat(local) })
             DropdownMenuItem(text = { Text(stringResource(R.string.orca_new_terminal)) },
                 leadingIcon = { AppIcon(UiSymbol.TERMINAL) }, enabled = ready && row.canCreate,

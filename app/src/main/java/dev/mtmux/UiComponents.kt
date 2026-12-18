@@ -48,7 +48,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 
-enum class UiSymbol { BACK, DOWN, NEXT, PLUS, SETTINGS, FOLDER, SORT, REFRESH, MORE, TERMINAL, SEARCH, LATEST, COPY, MIC, CLOSE, CHECK, SHIELD, KEY, TOOLS, REPLY, KEYBOARD, EDIT, SHIELD_ALERT, UNPLUG, LOCK, ALERT, ALERT_CIRCLE, INFO, SPARKLE, SERVER, ROUTE, CLOCK, EYE, FOLDER_PLUS, WAVE, GLOBE, LINK, HAND, LOG, FILE, ARROW_UP, ARROW_LEFT, PALETTE, STOP, SEND }
+enum class UiSymbol { BACK, DOWN, NEXT, PLUS, SETTINGS, FOLDER, SORT, REFRESH, MORE, TERMINAL, SEARCH, LATEST, COPY, MIC, CLOSE, CHECK, SHIELD, KEY, TOOLS, REPLY, KEYBOARD, EDIT, SHIELD_ALERT, UNPLUG, LOCK, ALERT, ALERT_CIRCLE, INFO, SPARKLE, SERVER, ROUTE, CLOCK, EYE, FOLDER_PLUS, WAVE, GLOBE, LINK, HAND, LOG, FILE, ARROW_UP, ARROW_LEFT, PALETTE, STOP, SEND, CHAT }
 /** Line icons shared with docs/plan-ui/shared/icons.js: SVG path data on a 24-unit grid, stroke 1.8. */
 private val iconPaths: Map<UiSymbol, List<Pair<String, Boolean>>> = mapOf(
     UiSymbol.BACK to listOf("M 15 18 l -6 -6 6 -6" to false),
@@ -95,6 +95,7 @@ private val iconPaths: Map<UiSymbol, List<Pair<String, Boolean>>> = mapOf(
     UiSymbol.ARROW_LEFT to listOf("M 19 12 H 5 M 11 6 l -6 6 6 6" to false),
     UiSymbol.PALETTE to listOf("M 12 3 a 9 9 0 1 0 0 18 c 1.2 0 1.8 -.8 1.8 -1.7 0 -1.3 -1.2 -1.6 -1.2 -2.8 0 -1 .8 -1.6 1.8 -1.6 H 17 a 4 4 0 0 0 4 -4 C 21 6.6 17 3 12 3 z" to false, "M 6.5 11.0 a 1.0 1.0 0 1 0 2.0 0 a 1.0 1.0 0 1 0 -2.0 0" to false, "M 9.5 7.5 a 1.0 1.0 0 1 0 2.0 0 a 1.0 1.0 0 1 0 -2.0 0" to false, "M 14.0 7.5 a 1.0 1.0 0 1 0 2.0 0 a 1.0 1.0 0 1 0 -2.0 0" to false),
     UiSymbol.STOP to listOf("M 6 6 h 12 v 12 h -12 z" to false),
+    UiSymbol.CHAT to listOf("M 6 4 H 18 Q 21 4 21 7 V 15 Q 21 18 18 18 H 10 L 5 21 V 18 Q 3 18 3 15 V 7 Q 3 4 6 4 Z M 8 9 H 16 M 8 13 H 13" to false),
     UiSymbol.SEND to listOf("M 3 3 L 22 12 L 3 21 L 7 12 Z M 7 12 H 21" to false),
 )
 private val vectors = UiSymbol.entries.associateWith { symbol ->
