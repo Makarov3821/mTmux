@@ -145,7 +145,12 @@ object OrcaInventory {
 
         val supportsChat = OrcaChat.STRUCTURED in caps
         val tabs = if (supportsChat) optional { rpc.call("session.tabs.listAll") } as? JsonObject else null
-        val chats = tabs?.let { chatItems(it, profileId, runtimeId, workspaceById, now) }.orEmpty()
+        val chats = tabs?.let {
+            val registered = if ("agent-session.structured.registered-agents.v1" in caps)
+                (optional { rpc.call("agentSession.agents") } as? JsonObject)?.let(::registeredChatAgents)
+            else null
+            chatItems(it, profileId, runtimeId, workspaceById, now, registered ?: listOf("codex", "opencode"))
+        }.orEmpty()
         val capabilities = BackendCapabilities(
             supported = caps,
             terminalAttach = "terminal.binary-stream.v1" in caps,
@@ -176,7 +181,8 @@ object OrcaInventory {
     }
 
     internal fun chatItems(
-        tabs: JsonObject, profile: String, runtime: String, workspaces: Map<String, WorkspaceRef>, now: Long
+        tabs: JsonObject, profile: String, runtime: String, workspaces: Map<String, WorkspaceRef>, now: Long,
+        agents: List<String>
     ): List<InventoryItem> {
         val result = mutableListOf<InventoryItem>()
         for (entry in (tabs["snapshots"] as? JsonArray).orEmpty()) {
@@ -186,7 +192,7 @@ object OrcaInventory {
                 val tab = element as? JsonObject ?: continue
                 if (tab.text("type") != "agent-session") continue
                 val id = tab.text("sessionId")?.takeIf(OrcaChat.sessionId::matches) ?: continue
-                val agent = tab.text("agent")?.takeIf { it in OrcaChat.agents } ?: continue
+                val agent = tab.text("agent")?.takeIf { it in agents } ?: continue
                 val status = tab["chatStatus"] as? JsonObject
                 val raw = status?.text("state")
                 val state = when {

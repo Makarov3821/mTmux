@@ -10,7 +10,7 @@ class ChatRefused : IllegalStateException("Orca chat request refused")
 
 data class ChatTarget(val workspace: String, val agent: String, val session: String) {
     init {
-        require(workspace.isNotBlank() && agent in OrcaChat.agents && OrcaChat.sessionId.matches(session))
+        require(workspace.isNotBlank() && OrcaChat.agentId.matches(agent) && OrcaChat.sessionId.matches(session))
     }
 }
 
@@ -51,7 +51,7 @@ class OrcaChat(
 ) {
     companion object {
         internal const val STRUCTURED = "agent-session.structured.v1"
-        internal val agents = setOf("codex", "opencode")
+        internal val agentId = Regex("[A-Za-z][A-Za-z0-9_-]{0,63}")
         internal val sessionId = Regex("[A-Za-z0-9_-]{8,128}")
         internal val readCapabilities = listOf(STRUCTURED, "agent-session.structured.registered-agents.v1",
             "agent-session.turn-item.v1", "agent-session.current-requests.v1")

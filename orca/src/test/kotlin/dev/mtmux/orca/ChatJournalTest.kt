@@ -65,10 +65,10 @@ class ChatJournalTest {
         fun tab(id: String, agent: String = "codex") =
             """{"sessionId":"$id","type":"agent-session","agent":"$agent","title":"same","chatStatus":{"state":"blocked"}}"""
         val tabs = listOf(tab("session1"), tab("session2", "opencode"), tab("session3"), tab("session3"),
-            tab("bad"), tab("session4", "unknown")).joinToString()
+            tab("bad"), tab("session4", "unknown"), tab("session5", "claude")).joinToString()
         val result = OrcaInventory.chatItems(obj("""{"snapshots":[{"worktree":"work","tabs":[$tabs]}]}"""),
-            "profile", "runtime", mapOf("work" to ws), 1)
-        assertEquals(listOf("session1", "session2"), result.map { it.ref.stableId })
+            "profile", "runtime", mapOf("work" to ws), 1, listOf("codex", "opencode", "claude"))
+        assertEquals(listOf("session1", "session2", "session5"), result.map { it.ref.stableId })
         assertTrue(result.all { it.ref.kind == SessionKind.CHAT && it.state == AgentState.AWAITING_APPROVAL })
     }
 }

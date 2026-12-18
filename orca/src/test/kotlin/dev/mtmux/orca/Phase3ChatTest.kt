@@ -496,7 +496,16 @@ class Phase3ChatTest {
         }
         val work = inventory().workspaces.single()
         val launcher = OrcaChatLauncher(client, device, "profile", runtime, 7) { true }
-        val choices = launcher.choices(work, agent)
+        var defaults: LaunchForm? = null
+        val form = launcher.options(work, agent) { defaults = it }
+        assertEquals(agent, defaults?.agent)
+        assertTrue(assertNotNull(defaults?.choices).models.isEmpty())
+        assertEquals(agent, form.agent)
+        assertTrue(agent in form.agents)
+        assertTrue("claude" in form.agents)
+        val choices = assertNotNull(form.choices)
+        assertFalse(choices.catalogUnavailable)
+        println("Launch registry: ${form.agents}")
         val lost = LaunchId.fresh(false)
         SshClient(pins).use { sender ->
             sender.connect(login)

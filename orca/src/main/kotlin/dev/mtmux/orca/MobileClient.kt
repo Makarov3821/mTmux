@@ -314,7 +314,9 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
 
         @Synchronized fun call(method: String, params: JsonObject = JsonObject(emptyMap())): JsonElement {
             val id = send(method, params)
-            val until = deadline()
+            // A cold model probe can outlive the normal RPC deadline. Only the optional listing waits.
+            val until = if (method == "agentSession.modelCatalog" && params["waitForListing"] == JsonPrimitive(true))
+                System.nanoTime() + 30_000_000_000L else deadline()
             while (true) {
                 val reply = receive(until) ?: continue
                 val stream = subscription
