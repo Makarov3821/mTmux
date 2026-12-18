@@ -489,6 +489,133 @@ class Phase3ChatTest {
         println("3B $agent request, tool result, stale response and queue passed")
     }
 
+    private fun verifyLaunch(client: MobileClient, login: Login, pins: PinStore, port: Int, runtime: String,
+                             device: MobileDevice, peer: MobileDevice, agent: String, root: File) {
+        fun inventory() = client.connected(peer, caps) {
+            OrcaInventory.fetch(it, "profile", peer.server, runtime).snapshot
+        }
+        val work = inventory().workspaces.single()
+        val launcher = OrcaChatLauncher(client, device, "profile", runtime, 7) { true }
+        val choices = launcher.choices(work, agent)
+        val lost = LaunchId.fresh(false)
+        SshClient(pins).use { sender ->
+            sender.connect(login)
+            sender.openLoopback(port).use { channel ->
+                OrcaSocket(channel, URI("ws://127.0.0.1:$port")).use { socket ->
+                    val cipher = authenticate(socket, MobileHandshake(device.server), null, device, caps)
+                    val fields = buildJsonObject {
+                        put("agent", agent)
+                        put("worktree", work.id)
+                        putJsonObject("options") { put("permissionMode", "ask") }
+                    }
+                    val request = buildJsonObject {
+                        put("id", UUID.randomUUID().toString())
+                        put("method", "agentSession.create")
+                        put("params", op("create", lost.session, fields))
+                    }
+                    socket.send(cipher.seal(request.toString().toByteArray()).base64())
+                    await("second device observes creation") { inventory().items.any { it.ref.stableId == lost.session } }
+                    // Close without reading the reply. Recovery must never submit another create.
+                }
+            }
+        }
+        assertEquals(lost.session, launcher.recover(work, agent, lost).ref.stableId)
+        assertEquals(1, inventory().items.count { it.ref.stableId == lost.session })
+        client.connected(peer, caps) {
+            assertEquals("deleted", it.chat("delete", buildJsonObject { put("sessionId", lost.session) }).text("outcome"))
+        }
+        println("3C $agent discarded create receipt and reconciled original session")
+
+        val selected = choices.models.first()
+        val options = LaunchOptions(selected.id, selected.efforts.keys.firstOrNull())
+        val id = LaunchId.fresh(true)
+        var writes = 0
+        val item = launcher.create(work, agent, id, options, "P3_FIRST") { writes++ }
+        assertEquals(id.session, item.ref.stableId)
+        assertEquals(7L, item.ref.authGeneration)
+        assertEquals(id.session, launcher.recover(work, agent, id).ref.stableId)
+        assertFailsWith<ChatTargetLost> {
+            launcher.recover(work, if (agent == "codex") "opencode" else "codex", id)
+        }
+        assertEquals(1, writes)
+        client.connected(peer, caps) { rpc ->
+            rpc.waitForReply(id.session, 1)
+            val chosen = rpc.chat("options", buildJsonObject { put("sessionId", id.session) }).obj("current")
+            assertEquals("ask", chosen.text("permissionMode"))
+            assertEquals(selected.id, chosen.text("model"))
+            if (options.effort != null) assertEquals(options.effort, chosen.text("effort"))
+            assertEquals(1, rpc.page(id.session).messages("P3_FIRST"))
+        }
+        println("3C $agent model, effort, ask, initial prompt and recovery passed")
+        SshClient(pins).use { ssh ->
+            ssh.connect(login)
+            val target = ChatTarget(work.id, agent, id.session)
+            val chat = OrcaChat(MobileClient(ssh, port, runtime), device, target)
+            val snapshot = java.util.concurrent.atomic.AtomicReference<ChatHistory>()
+            val watcher = CompletableFuture.runAsync { chat.watch { snapshot.set(it) } }
+            try {
+                await("initial chat ready") { snapshot.get()?.canSend == true }
+                assertTrue(chat.supportsAttachments && chat.supportsRename && chat.supportsDelete)
+                val bytes = "sample content\n".repeat(15000).encodeToByteArray()
+                val attachment = ChatAttachment("example file.txt", bytes.size.toLong(), false) { bytes.inputStream() }
+                val uploads = File(root, "data/agent-session-attachments")
+                fun parts() = uploads.walkTopDown().count { it.name == ".upload.part" }
+                val baseline = parts()
+                val failed = OrcaChat.operationId()
+                assertFailsWith<ChatUploadFailed> {
+                    chat.send("P3_INCOMPLETE", failed, attachment = attachment) { error("interrupted") }
+                }
+                assertFalse(chat.recorded(failed))
+                assertEquals(baseline, parts())
+                var authorized = true
+                assertFailsWith<ChatTargetLost> {
+                    client.connected(device, caps) { rpc ->
+                        attachment.upload(rpc, device.id, target, { authorized }) { authorized = false }
+                    }
+                }
+                assertEquals(baseline, parts())
+                SshClient(pins).use { cutting ->
+                    cutting.connect(login)
+                    assertFails {
+                        MobileClient(cutting, port, runtime).connected(device, caps) { rpc ->
+                            attachment.upload(rpc, device.id, target, { true }) { cutting.cancel() }
+                        }
+                    }
+                }
+                var chunks = 0
+                chat.send("P3_DOCUMENT", OrcaChat.operationId(), attachment = attachment) { chunks++ }
+                assertTrue(chunks >= 2)
+                assertEquals(baseline, parts())
+                await("document reply") {
+                    snapshot.get().let { h -> h.canSend && h.items.count { it.content == "P3_MODEL_OK" } == 2 }
+                }
+                val png = java.util.Base64.getDecoder().decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+                val image = ChatAttachment("probe.png", png.size.toLong(), true) { png.inputStream() }
+                chat.send("P3_IMAGE", OrcaChat.operationId(), attachment = image)
+                await("image reply") {
+                    snapshot.get().let { h -> h.canSend && h.items.count { it.content == "P3_MODEL_OK" } == 3 }
+                }
+                client.connected(peer, caps) { rpc ->
+                    val rows = rpc.page(id.session).list("items").map { it.obj("body") }
+                    assertTrue(rows.any { it.toString().contains("example file.txt") })
+                    assertTrue(rows.any { it.toString().contains("image-ref") })
+                    assertTrue(rows.none { it.toString().contains("P3_INCOMPLETE") })
+                }
+                println("3C $agent interrupted upload, retry, document and PNG passed")
+                chat.rename("Mobile probe")
+                assertEquals("Mobile probe", inventory().items.single { it.ref.stableId == id.session }.title)
+                chat.delete()
+                assertTrue(inventory().items.none { it.ref.stableId == id.session })
+                assertFailsWith<ChatTargetLost> { launcher.recover(work, agent, id) }
+                println("3C $agent rename, deletion and stale recovery passed")
+            } finally {
+                ssh.cancel()
+                runCatching { watcher.get(5, TimeUnit.SECONDS) }
+                assertTrue(watcher.isDone)
+            }
+        }
+    }
+
     @Test fun verifyChat() {
         assumeTrue(System.getenv("MTMUX_ORCA_CHAT") == "1")
         val root = File(System.getenv("MTMUX_ORCA_FIXTURE")).canonicalFile
@@ -539,6 +666,7 @@ class Phase3ChatTest {
                 val agents = if (config["openCode"] == JsonPrimitive(true)) listOf("codex", "opencode")
                     else listOf("codex")
                 for (agent in agents) {
+                    verifyLaunch(client, login, pins, port, runtime, first, second, agent, root)
                     val id = UUID.randomUUID().toString()
                     client.connected(first, caps) { a ->
                         val missing = a.call("nativeChat.readSession", buildJsonObject {

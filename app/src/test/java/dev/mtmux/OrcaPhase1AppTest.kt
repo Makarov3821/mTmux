@@ -93,6 +93,29 @@ class OrcaPhase1AppTest {
         }
     }
 
+    @Test fun pendingLaunchIsExclusiveAndBoundToAuthorization() {
+        val prefs = MemoryPrefs()
+        val box = JvmAesBox()
+        val auth = OrcaAuthStore(prefs, box)
+        val device = MobileDevice.fromStored(Base64.getEncoder().encodeToString(ByteArray(32) { 1 }),
+            "device", 1, ByteArray(32) { 2 })
+        val record = auth.save("p", "r", 1234, "1.4.309", device, "route")
+        val work = WorkspaceRef("path:/private", name = "private", path = "/private",
+            executionHost = ExecutionHostRef("local", true))
+        val pending = PendingLaunch("codex", PendingLaunch.digest(work), dev.mtmux.orca.LaunchId.fresh(true))
+        auth.updateLaunch(record, null, pending)
+        val restored = OrcaAuthStore(prefs, box)
+        assertEquals(pending, restored.pendingLaunch("p"))
+        assertFalse(prefs.getString("launch:p", "")!!.contains("/private"))
+        assertTrue(runCatching { restored.updateLaunch(record, null, pending) }.isFailure)
+        auth.updateLaunch(record, pending, null)
+        assertNull(restored.pendingLaunch("p"))
+        auth.updateLaunch(record, null, pending)
+        restored.clearLocal("p")
+        assertNull(auth.pendingLaunch("p"))
+        assertTrue(runCatching { auth.updateLaunch(record, null, pending) }.isFailure)
+    }
+
     @Test fun disabledBackendIsNotAReconnectTarget() {
         val p = ServerProfile(name = "local", host = "host", port = 22, user = "me", path = "tmux",
             keyAuthentication = false, enableOrca = true)

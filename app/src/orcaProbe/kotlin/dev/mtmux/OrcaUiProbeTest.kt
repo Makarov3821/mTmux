@@ -36,6 +36,77 @@ class OrcaUiProbeTest {
 
     private val changes get() = InstrumentationRegistry.getArguments().getString("orcaChanges") == "true"
 
+    private fun verifyNewChat(store: ServerProfiles, id: String, agent: String) {
+        val start = "new-chat-$id"
+        waitFor(hasTestTag(start))
+        compose.onNodeWithTag(start).performScrollTo().performClick()
+        if (agent != "codex") {
+            compose.onNodeWithTag("chat-agent").performScrollTo().performClick()
+            compose.onNodeWithTag("chat-agent-$agent").performClick()
+        }
+        waitFor(hasTestTag("chat-first"))
+        compose.onNodeWithTag("chat-permission").assertTextContains(compose.activity.getString(R.string.chat_ask))
+        compose.onNodeWithTag("chat-permission").performScrollTo().performClick()
+        compose.onNodeWithTag("chat-permission-full").performClick()
+        compose.onNodeWithTag("chat-create").assertIsNotEnabled()
+        compose.onNodeWithTag("chat-permission").performScrollTo().performClick()
+        compose.onNodeWithTag("chat-permission-ask").performClick()
+        if (agent == "opencode") {
+            compose.onNodeWithTag("chat-model").performScrollTo().performClick()
+            compose.onNodeWithTag("chat-model-fixture/fixture").performClick()
+        }
+        compose.onNodeWithTag("chat-first").performScrollTo().performTextInput("P3_START_$agent")
+        compose.onNodeWithTag("chat-create").performClick()
+        val done = hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed))
+        waitFor(done)
+        compose.onNodeWithTag("chat-list").performScrollToNode(hasText("P3_START_$agent"))
+        val created = store.recent().first()
+        assertEquals(agent, created.orcaAgent)
+        assertNull(OrcaAuthStore(compose.activity).pendingLaunch(id))
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            val resolver = compose.activity.contentResolver
+            val file = checkNotNull(resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "mtmux-$agent.txt")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "text/plain")
+                }))
+            try {
+                checkNotNull(resolver.openOutputStream(file)).use { it.write("fixture".repeat(30000).encodeToByteArray()) }
+                val instrumentation = InstrumentationRegistry.getInstrumentation()
+                val filter = android.content.IntentFilter(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                    addDataType("*/*")
+                }
+                val monitor = instrumentation.addMonitor(filter,
+                    android.app.Instrumentation.ActivityResult(android.app.Activity.RESULT_OK, android.content.Intent().setData(file)), true)
+                try {
+                    compose.onNodeWithTag("chat-attach").performClick()
+                    assertEquals(1, monitor.hits)
+                    waitFor(hasTestTag("chat-picked"))
+                } finally {
+                    instrumentation.removeMonitor(monitor)
+                }
+                compose.onNodeWithTag("chat-draft").performTextInput("P3_FILE_$agent")
+                compose.onNodeWithTag("chat-send").performClick()
+                waitFor(hasTestTag("chat-attachment"))
+                waitFor(done)
+                compose.onNodeWithTag("chat-picked").assertDoesNotExist()
+            } finally {
+                resolver.delete(file, null, null)
+            }
+        }
+        compose.onNodeWithTag("chat-manage").performClick()
+        compose.onNodeWithTag("chat-new-name").performTextInput("Mobile $agent")
+        compose.onNodeWithTag("chat-rename").performClick()
+        waitFor(hasTestTag("chat-manage") and isEnabled())
+        compose.onNodeWithTag("chat-manage").performClick()
+        compose.onNodeWithTag("chat-delete").performClick()
+        compose.onNodeWithTag("chat-delete-confirm").performClick()
+        waitFor(hasTestTag(start))
+        assertFalse(store.recent().any { it.isChat && it.orcaHandle == created.orcaHandle })
+        compose.onNodeWithTag("orca-$id-${created.orcaHandle}").assertDoesNotExist()
+    }
+
     private fun verifyReview() {
         waitFor(hasTestTag("orca-review"))
         compose.onNodeWithTag("orca-review").performClick()
@@ -188,6 +259,7 @@ class OrcaUiProbeTest {
                 InstrumentationRegistry.getArguments().getString("chat$agent")?.let { agent to it }
             }
             if (chats.isNotEmpty()) {
+                for ((agent, _) in chats) verifyNewChat(store, id, agent)
                 if (changes) {
                     waitFor(hasTestTag("orca-alert-switch"))
                     compose.onNodeWithTag("orca-alert-switch").performScrollTo().performClick()
