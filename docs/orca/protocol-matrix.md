@@ -59,7 +59,10 @@
 | `agentSession.agents` | `ok` | `ok` | 是 / 是 / 是 | 声明 `agent-session.structured.v1` 后可查。注册 Agent 的能力名为 `agent-session.structured.registered-agents.v1` |
 | `nativeChat.readSession` | `notFound` | `notFound` | 是 / 是 / 仅测不存在的 ID | RPC 成功但结果为 `notFound=true`。原探针没有读到真实 transcript |
 | `agentSession.history`、`subscribe` | 通过 | 通过 | 是 / 是 / 是 | 真实会话的 tail、before、after、snapshot、batch。不存在的会话返回 `agent_session_identity_required` |
-| `agentSession.create` | 通过 | 通过 | 是 / 是 / 是 | Codex 与 OpenCode。创建失败也可能留下会话记录 |
+| `agentSession.create` | 通过 | 通过 | 是 / 是 / 是 | [3C](../testing/orca-phase3c.md) 两类 Agent 可带首条消息。丢失回执按原 ID 查清单和历史，创建失败也可能留下记录 |
+| `agentSession.modelCatalog`、`options` | 通过 | 通过 | 是 / 是 / 是 | Codex 核对模型和推理档位，OpenCode 测试模型无推理档位。两者均核对询问权限 |
+| `agentSessionAttachment.uploadStart`、`uploadAppend`、`uploadCommit`、`uploadAbort` | 通过 | 通过 | 是 / 是 / 是 | 测试文档与 PNG。取消未提交的上传和删除已提交附件是不同操作 |
+| `agentSession.rename`、`delete` | 通过 | 通过 | 是 / 是 / 是 | 仅在测试会话操作。删除对话后服务端可能保留已上传附件 |
 | `agentSession.send`、`sendRecorded`、`cancel` | 通过 | 通过 | 是 / 是 / 是 | 同 ID 去重、回执丢失核对、忙时排队、停止和原会话续发。排队中已可查询到记录 |
 | `agentSession.currentRequests`、`respondToApproval` | 通过 | 通过 | 是 / 是 / 是 | Codex 和 OpenCode 的单次允许及停止或拒绝，双设备核对最终决定 |
 | `agentSession.respondToQuestion` | Codex 通过 | Codex 通过 | 是 / 是 / 是 | 选项、自由文本与不同答案竞争。OpenCode 未测 |

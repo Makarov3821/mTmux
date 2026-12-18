@@ -23,7 +23,7 @@
 - [测试记录](testing/) 与 [原始证据](evidence/)：保留对应版本和环境的结论。
 - [预览加载与缓存](design/preview-viewport-cache.md)及其[验证记录](testing/preview-viewport-cache.md)。
 - [连接性能与日志](testing/connection-performance.md)、[tmux Doctor](testing/tmux-doctor.md)、[输入恢复](testing/terminal-ime-recovery.md)。
-- [Orca 集成路线图与首版验收](orca/roadmap.md)涵盖终端收尾、已有 Agent 接管、审批、提醒和只读 Diff。参见 [Phase 3 协议验证](testing/orca-phase3-validation.md)、[3A 已有对话接管](testing/orca-phase3a.md)、[3B 审批、回答与消息去向](testing/orca-phase3b.md)和 [4A 提醒与工作区变更](testing/orca-phase4a.md)。
+- [Orca 集成路线图与首版验收](orca/roadmap.md)涵盖终端收尾、已有 Agent 接管、审批、提醒和只读 Diff。参见 [Phase 3 协议验证](testing/orca-phase3-validation.md)、[3A 已有对话接管](testing/orca-phase3a.md)、[3B 审批、回答与消息去向](testing/orca-phase3b.md)、[4A 提醒与工作区变更](testing/orca-phase4a.md)和 [3C 新建与管理对话](testing/orca-phase3c.md)。
 - Orca 验证资料包括 [Mobile 协议与真实 SSH 验证](testing/orca-mobile.md)、[G0 协议矩阵](orca/protocol-matrix.md)、[G0 决策记录](orca/g0-decisions.md)、[P0 评审](testing/orca-p0-review.md)与 [P0 回归记录](testing/orca-p0-validation.md)。
 - [当前语音引擎迁移](testing/voice-xasr.md)与独立 [Audio Lab](../test-audio/README.md) 历史实验。
 - [图集采集说明](screenshots/README.md)：图集在本地生成并被 Git 忽略，不作为功能回归证据。
