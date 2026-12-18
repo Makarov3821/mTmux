@@ -7,7 +7,7 @@ import re
 
 ROOT = Path(__file__).resolve().parents[1]
 HEADER = re.compile(r"^##[ \t]+\[([^\]\r\n]+)\](?:[ \t]+.*)?$")
-VERSION = re.compile(r"\d+\.\d+\.\d+(?:[-+][A-Za-z0-9][A-Za-z0-9.+-]*)?")
+VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.rc-[1-9][0-9]*|[-+][A-Za-z0-9][A-Za-z0-9.+-]*)?")
 
 
 class ReleaseNotesError(ValueError):
@@ -35,7 +35,7 @@ def version_headers(lines):
 def extract_notes(changelog: str, version: str) -> str:
     version = version.removeprefix("v")
     if not VERSION.fullmatch(version):
-        raise ReleaseNotesError("Expected a release version such as 0.9.3 or 0.9.3-rc.1")
+        raise ReleaseNotesError("Expected a release version such as 0.9.3, 0.9.3-rc.1 or 0.10.0.rc-1")
     lines = changelog.splitlines()
     headers = list(version_headers(lines))
     matches = [index for index, (_, label) in enumerate(headers) if label == version]

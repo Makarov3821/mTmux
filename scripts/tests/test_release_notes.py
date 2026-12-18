@@ -32,6 +32,14 @@ Legacy internal record with paragraphs.
         with self.assertRaisesRegex(ReleaseNotesError, "No CHANGELOG entry"):
             extract_notes("## [Unreleased]\n- Pending.\n## [0.9.3]\n- Existing.\n", "0.9.4")
 
+    def test_dotted_release_candidate_uses_exact_version(self):
+        source = "## [0.10.0.rc-1]\n- Candidate.\n## [0.10.0.rc-10]\n- Later.\n"
+        for version in ("0.10.0.rc-1", "v0.10.0.rc-1"):
+            self.assertEqual(extract_notes(source, version), "- Candidate.\n")
+        for version in ("0.10.0.rc-", "0.10.0.rc-0", "0.10.0.rc-1-extra", "0.10.0.1"):
+            with self.assertRaisesRegex(ReleaseNotesError, "Expected a release version"):
+                extract_notes(source, version)
+
     def test_empty_entry_and_empty_bullet_fail(self):
         for body in ["", "\n\n", "- "]:
             with self.subTest(body=body), self.assertRaises(ReleaseNotesError):
