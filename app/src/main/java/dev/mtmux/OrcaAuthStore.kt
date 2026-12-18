@@ -171,9 +171,20 @@ class OrcaAuthStore internal constructor(
                 .putLong("gen:$profileId", nextGen)
                 .putString("meta:$profileId", encodeRecord(rec))
                 .putString("secret:$profileId", encrypted)
+                .remove("launch:$profileId")
                 .commit()
         ) { "orca auth commit failed" }
         rec
+    }
+
+    internal fun pendingLaunch(id: String): PendingLaunch? = synchronized(lock) {
+        preferences.getString("launch:$id", null)?.let(PendingLaunch::decode)
+    }
+
+    internal fun updateLaunch(record: OrcaAuthRecord, expected: PendingLaunch?, next: PendingLaunch?) = synchronized(lock) {
+        val id = record.profileId
+        check(!record.revoked && record(id) == record && pendingLaunch(id) == expected)
+        check(preferences.edit().putString("launch:$id", next?.encode()).commit())
     }
 
     fun loadDevice(profileId: String, expectedGeneration: Long? = null): MobileDevice? = synchronized(lock) {
@@ -196,7 +207,7 @@ class OrcaAuthStore internal constructor(
         val confirmed = expected.copy(port = port, verifiedRouteRevision = revision,
             authGeneration = expected.authGeneration + 1)
         check(preferences.edit().putLong("gen:$id", confirmed.authGeneration)
-            .putString("meta:$id", encodeRecord(confirmed)).commit())
+            .putString("meta:$id", encodeRecord(confirmed)).remove("launch:$id").commit())
         confirmed
     }
 
@@ -208,7 +219,7 @@ class OrcaAuthStore internal constructor(
             check(preferences.edit()
                 .putLong("gen:$profileId", next)
                 .putString("meta:$profileId", encodeRecord(rec.copy(revoked = true, authGeneration = next)))
-                .remove("secret:$profileId").commit())
+                .remove("secret:$profileId").remove("launch:$profileId").commit())
             cache.clear(profileId)
             true
         }
@@ -226,6 +237,7 @@ class OrcaAuthStore internal constructor(
             preferences.edit()
                 .putLong("gen:$profileId", nextGen)
                 .remove("meta:$profileId")
+                .remove("launch:$profileId")
                 .remove("secret:$profileId")
                 .commit()
         ) { "orca auth clear failed" }

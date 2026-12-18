@@ -44,7 +44,7 @@ internal fun AgentState.chatLabelRes() = when (this) {
 internal fun OrcaChatScreen(
     profile: ServerProfile, task: RecentTask, profiles: ServerProfiles, auth: OrcaAuthStore,
     draft: ChatDraft, server: String, workspace: String,
-    onBack: () -> Unit, onConnected: () -> Unit, onRevoked: () -> Unit,
+    onBack: () -> Unit, onConnected: () -> Unit, onRevoked: () -> Unit, onDeleted: () -> Unit,
     onTerminal: ((RecentTask) -> Unit)? = null
 ) {
     ProtectSensitiveContent()
@@ -113,6 +113,7 @@ internal fun OrcaChatScreen(
                 Text(workspace, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
+            ChatManagement(controller, server, task, onDeleted)
             if (live != null) ReviewButton(live) { live.review(task.linkOrigin()) }
             if (onTerminal != null && live != null && !controller.writing) {
                 ChatLinkButton(task, controller.connectionToken, { live.linkedTerminal(task.linkOrigin()) }) {
@@ -170,7 +171,7 @@ internal fun OrcaChatScreen(
             }
         } else draft.delivery?.let { state ->
             Text(stringResource(when (state) {
-                Delivery.SENDING -> R.string.chat_sending
+                Delivery.SENDING -> if (draft.attachment != null) R.string.chat_uploading else R.string.chat_sending
                 Delivery.QUEUED -> R.string.chat_queued
                 Delivery.RECORDED -> R.string.chat_recorded
                 Delivery.FAILED -> R.string.chat_delivery_failed
@@ -182,7 +183,9 @@ internal fun OrcaChatScreen(
         if (live != null && history?.state in setOf(AgentState.AWAITING_APPROVAL, AgentState.AWAITING_INPUT)) {
             ChatRequests(controller, server, task.orcaWorktreePath.ifBlank { workspace })
         }
+        ChatAttachmentRow(controller)
         Row(Modifier.fillMaxWidth().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            ChatAttachmentButton(controller)
             ChatDraftTools(controller) { draft.text = it }
             OutlinedTextField(draft.text, { if (it.length <= 65536) draft.text = it },
                 Modifier.weight(1f).testTag("chat-draft"), maxLines = 5,
@@ -193,12 +196,12 @@ internal fun OrcaChatScreen(
             val enabled = live?.writable == true && !controller.writing
             if (turn != null) AppIconButton(UiSymbol.STOP, stringResource(R.string.chat_stop),
                 { controller.stop(turn) }, Modifier.testTag("chat-stop"), enabled = enabled, tone = IconTone.DANGER)
-            if (history?.canQueue == true && live?.supportsQueue == true && draft.text.isNotBlank()) {
+            if (history?.canQueue == true && live?.supportsQueue == true && draft.attachment == null && draft.text.isNotBlank()) {
                 TextButton({ controller.send(queue = true) }, Modifier.testTag("chat-queue"),
                     enabled = enabled && draft.pending == null) { Text(stringResource(R.string.chat_queue)) }
             } else if (turn == null) AppIconButton(UiSymbol.SEND, stringResource(R.string.chat_send), { controller.send() },
                 Modifier.testTag("chat-send"), enabled = enabled && history?.canSend == true &&
-                    draft.text.isNotBlank() && draft.pending == null, tone = IconTone.PROMINENT)
+                    (draft.text.isNotBlank() || draft.attachment != null) && draft.pending == null, tone = IconTone.PROMINENT)
         }
     }
 }
@@ -229,6 +232,8 @@ private fun ChatMessage(row: ChatItem, agent: String) {
             Text(title, Modifier.weight(1f), color = colors.primary, style = MaterialTheme.typography.labelLarge)
             if (row.content.isNotEmpty()) ChatCopy(row.content)
         }
+        for (file in row.attachments) Text(stringResource(R.string.chat_attachment) + " · " + file,
+            Modifier.testTag("chat-attachment"), style = MaterialTheme.typography.labelMedium)
         row.tool?.let { ChatToolView(it) }
         row.request?.let { prompt ->
             prompt.detail?.let { SelectionContainer { Text(it, style = MaterialTheme.typography.bodySmall) } }

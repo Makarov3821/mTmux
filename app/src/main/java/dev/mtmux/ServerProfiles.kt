@@ -41,6 +41,11 @@ class ServerProfiles(context: Context) {
             java.security.MessageDigest.getInstance("SHA-256").digest(target.toByteArray()))
     }
 
+    internal fun forgetChat(key: ChatKey) {
+        val retained = recent().filterNot { it.isChat && it.chatKey() == key }
+        check(preferences.edit().putString("recent-tasks", encodeTasks(retained)).commit())
+    }
+
     fun forgetOrca(profileId: String) {
         val retained = recent().filterNot { it.isOrca && it.profileId == profileId }
         check(preferences.edit().putString("recent-tasks", encodeTasks(retained)).commit())

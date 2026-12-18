@@ -41,7 +41,8 @@ import kotlinx.coroutines.sync.withPermit
 private data class HomeRow(val snapshot: ServerSnapshot? = null, val refreshing: Boolean = false,
                            val progress: UiText = uiText(R.string.home_refreshing), val error: UiText? = null, val challenge: HostKeyChallenge? = null)
 private data class OrcaRow(val snapshot: InventorySnapshot? = null, val state: BackendConnectionState = BackendConnectionState.DISABLED,
-                           val refreshing: Boolean = false, val error: UiText? = null, val identityConflict: Boolean = false, val canCreate: Boolean = false, val canAttach: Boolean = true)
+                           val refreshing: Boolean = false, val error: UiText? = null, val identityConflict: Boolean = false, val canCreate: Boolean = false, val canAttach: Boolean = true,
+                           val canStartChat: Boolean = false)
 private fun OrcaRow.isFresh(now: Long) = state == BackendConnectionState.READY && error == null &&
     snapshot != null && !AutomaticRefreshPolicy.intervalElapsed(snapshot.updatedAt, maxOf(now, snapshot.updatedAt))
 
@@ -118,6 +119,7 @@ private class HomeRefresh {
     var delete by remember { mutableStateOf<ServerProfile?>(null) }
     var trust by remember { mutableStateOf<Pair<ServerProfile,HostKeyChallenge>?>(null) }
     var creatingTmux by remember { mutableStateOf<ServerProfile?>(null) }
+    var startingChat by remember { mutableStateOf<Pair<ServerProfile, List<WorkspaceRef>>?>(null) }
     var creatingOrca by remember { mutableStateOf<Pair<ServerProfile, List<WorkspaceRef>>?>(null) }
     var doctorInvitation by remember { mutableStateOf<ServerProfile?>(null) }
     var doctorProfile by remember { mutableStateOf<ServerProfile?>(null) }
@@ -245,6 +247,9 @@ private class HomeRefresh {
                             }.map { it.copy(state = AgentState.UNKNOWN, writable = false) }
                         )
                         orcaRows[profile.id] = OrcaRow(visible, BackendConnectionState.READY, identityConflict = conflict,
+                            canStartChat = backend.capabilities.value.nativeChat && !conflict && snap.complete &&
+                                snap.serverVersion in dev.mtmux.orca.OrcaInventory.VERIFIED_VERSIONS &&
+                                "agent-session.create-options.v1" in backend.capabilities.value.supported,
                             canCreate = backend.capabilities.value.terminalCreate, canAttach = backend.capabilities.value.terminalAttach)
                     } else {
                         orcaRows[profile.id] = OrcaRow(cached, backend.connectionState.value, refreshing = false)
@@ -650,7 +655,7 @@ private class HomeRefresh {
                     }
                 }
                 HomePullRefresh(pullRefreshing,
-                    enabled=menu==null && folderMenu==null && !sortMenu && !folderDialog && deletingFolder==null && movingServer==null && delete==null && trust==null && doctorProfile==null && doctorInvitation==null && creatingTmux==null && creatingOrca==null && orcaDialogProfile==null && opening==null,
+                    enabled=menu==null && folderMenu==null && !sortMenu && !folderDialog && deletingFolder==null && movingServer==null && delete==null && trust==null && doctorProfile==null && doctorInvitation==null && creatingTmux==null && creatingOrca==null && startingChat==null && orcaDialogProfile==null && opening==null,
                     onRefresh={pullRefresh()},modifier=Modifier.weight(1f).fillMaxWidth()) {
                 Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
                 if(profiles.isEmpty() && folders.isEmpty()) Surface(Modifier.fillMaxWidth().padding(top=32.dp,start=4.dp,end=4.dp),shape=RoundedCornerShape(22.dp),color=MaterialTheme.colorScheme.surface) {
@@ -856,6 +861,14 @@ private class HomeRefresh {
                                         Text(stringResource(if (orcaState.snapshot.complete) R.string.orca_cached else R.string.orca_partial),
                                             Modifier.padding(horizontal=16.dp), style=MaterialTheme.typography.labelSmall)
                                     }
+                                    if (orcaState.canStartChat && orcaState.state == BackendConnectionState.READY) {
+                                        val local = orcaState.snapshot?.workspaces.orEmpty().filter { it.executionHost.isLocalServer }
+                                        if (local.isNotEmpty()) TextButton({ startingChat = profile to local },
+                                            Modifier.padding(horizontal = 8.dp).testTag("new-chat-${profile.id}")) {
+                                            AppIcon(UiSymbol.PLUS, modifier = Modifier.size(16.dp))
+                                            Text(stringResource(R.string.chat_start_new))
+                                        }
+                                    }
                                     val orcaItems = orcaState.snapshot?.items.orEmpty().filter { item ->
                                         search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
                                             item.matchesOrcaSearch(search)
@@ -1012,6 +1025,17 @@ private class HomeRefresh {
         onCreateReady={doctorProfile=null;doctorRevision++;creatingTmux=profile})} }
     creatingTmux?.let { profile -> NewTmuxDialog(profile, warmConnections, onDismiss={mayHaveChanged -> creatingTmux=null;doctorRevision++;if(mayHaveChanged) refresh(profile)},
         onTrustRequired={trust=profile to it},onCreated={task,client -> creatingTmux=null;doctorRevision++;onOpen(profile,task,client)}) }
+    startingChat?.let { (profile, workspaces) ->
+        OrcaNewChatDialog(profile, workspaces, store, orcaAuth, privacyDisplay,
+            onCreated = { item ->
+                startingChat = null
+                onOpenOrca(profile, item)
+            }, onRevoked = {
+                startingChat = null
+                onOrcaCleared(profile.id)
+                refreshOrca(profile, forceInterval = true)
+            }, onDismiss = { startingChat = null })
+    }
     creatingOrca?.let { (profile, workspaces) ->
         OrcaNewTerminalDialog(
             profile = profile,

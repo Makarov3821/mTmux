@@ -16,6 +16,7 @@ internal fun RecentTask.chatKey() = ChatKey(profileId, orcaGeneration, orcaRunti
 /** Never persisted. A lost acknowledgement keeps the draft locked until reconciliation or explicit review. */
 internal class ChatDraft {
     var text by mutableStateOf("")
+    var attachment by mutableStateOf<ChatAttachment?>(null)
     var pending by mutableStateOf<String?>(null)
 
     var operation: String? = null
@@ -40,6 +41,7 @@ internal class ChatDraft {
         if (pending == operation) {
             pending = null
             text = ""
+            attachment = null
         }
     }
 }
@@ -70,6 +72,9 @@ internal class OrcaChatController(
         private set
     var writing by mutableStateOf(false)
         private set
+    var uploaded by mutableLongStateOf(0)
+        private set
+    private var managing = false
     var paging by mutableStateOf(false)
         private set
 
@@ -147,7 +152,7 @@ internal class OrcaChatController(
                         }
                     }
                 } catch (error: Exception) {
-                    if (token != attempt || error is CancellationException) return@launch
+                    if (token != attempt || managing || error is CancellationException) return@launch
                     invalidate()
                     when (error) {
                         is OrcaAuthRejectedException -> { revoke(); return@launch }
@@ -158,6 +163,7 @@ internal class OrcaChatController(
                         }
                     }
                 }
+                if (managing) return@launch
                 if (token == attempt) invalidate()
                 problem = R.string.chat_offline
             }
@@ -169,6 +175,8 @@ internal class OrcaChatController(
         if (draft.pending != null) draft.delivery = Delivery.UNKNOWN
         chat = null
         writing = false
+        managing = false
+        uploaded = 0
         paging = false
         ssh?.cancel()
     }
@@ -177,6 +185,7 @@ internal class OrcaChatController(
         problem = R.string.orca_revoked
         history = null
         draft.text = ""
+        draft.attachment = null
         draft.pending = null
         draft.answers.clear()
         draft.uncertainAnswer = null
@@ -210,9 +219,47 @@ internal class OrcaChatController(
     fun send(queue: Boolean = false) {
         val text = draft.text
         val allowed = if (queue) history?.canQueue == true && chat?.supportsQueue == true else history?.canSend == true
-        if (!allowed || text.isBlank() || draft.pending != null) return
+        val file = draft.attachment
+        if (!allowed || (text.isBlank() && file == null) || draft.pending != null || queue && file != null) return
         val operation = OrcaChat.operationId()
-        execute(operation = operation) { it.send(text, operation, queue) }
+        val token = attempt
+        uploaded = 0
+        execute(operation = operation) { live ->
+            live.send(text, operation, queue, file) { count ->
+                scope.launch { if (current(token) && draft.pending == operation) uploaded = count }
+            }
+        }
+    }
+
+    fun manage(name: String?, onSuccess: () -> Unit) {
+        val live = chat ?: return
+        val token = attempt
+        if (writing || !live.writable || history?.canSend != true || draft.pending != null) return
+        writing = true
+        managing = true
+        problem = null
+        scope.launch(Dispatchers.Main) {
+            try {
+                withContext(Dispatchers.IO) {
+                    if (name == null) live.delete() else live.rename(name)
+                    if (auth.generation(profile.id) == key.generation) {
+                        cache.clear(profile.id)
+                        if (name == null) profiles.forgetChat(key)
+                    }
+                }
+                if (current(token)) {
+                    if (name == null) leave() else start()
+                    onSuccess()
+                }
+            } catch (e: Exception) {
+                if (!current(token) || e is CancellationException) return@launch
+                if (e is OrcaAuthRejectedException) { leave(); revoke() }
+                else {
+                    start()
+                    problem = R.string.chat_manage_error
+                }
+            }
+        }
     }
 
     fun answer(prompt: ChatRequest, option: String? = null) {
@@ -252,7 +299,10 @@ internal class OrcaChatController(
                 }
             } catch (error: Exception) {
                 if (token != attempt || error is CancellationException) return@launch
-                if (error is ChatRequestExpired || prompt != null && (error is RpcRejectedException || error is ChatRefused)) {
+                if (error is ChatUploadFailed) {
+                    if (operation != null && draft.pending == operation) draft.reconcile(operation, Delivery.FAILED)
+                    problem = R.string.chat_upload_error
+                } else if (error is ChatRequestExpired || prompt != null && (error is RpcRejectedException || error is ChatRefused)) {
                     start()
                     problem = R.string.chat_expired
                 } else if (!submitted && (error is ChatRefused || error is RpcRejectedException)) {

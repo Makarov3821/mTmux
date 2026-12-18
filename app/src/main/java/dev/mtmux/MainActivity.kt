@@ -1174,6 +1174,12 @@ class MainActivity : AppCompatActivity() {
                         onBack = { home() },
                         onConnected = { recentTasks = profileStore.recent() },
                         onRevoked = { clearOrcaReferences(selected.profile.id) },
+                        onDeleted = {
+                            chatDrafts.remove(task.chatKey())
+                            reconnectTarget = null
+                            recentTasks = profileStore.recent()
+                            home()
+                        },
                         onTerminal = { next ->
                             chatTask = null
                             resumeAfterWebReload = TaskConnection(selected.profile, next)
@@ -1485,6 +1491,11 @@ class MainActivity : AppCompatActivity() {
                                 privacySettings.label(selection.profile, privacyDisplay),
                                 privacySettings.maskPath(task.windowName, privacyDisplay),
                                 onBack = { linkedChat = null },
+                                onDeleted = {
+                                    chatDrafts.remove(task.chatKey())
+                                    recentTasks = profileStore.recent()
+                                    linkedChat = null
+                                },
                                 onConnected = { recentTasks = profileStore.recent() },
                                 onRevoked = {
                                     linkedChat = null
