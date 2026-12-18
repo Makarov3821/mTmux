@@ -38,13 +38,56 @@ class OrcaUiProbeTest {
 
     private fun verifyNewChat(store: ServerProfiles, id: String, agent: String) {
         val start = "new-chat-$id"
-        waitFor(hasTestTag(start))
-        compose.onNodeWithTag(start).performScrollTo().performClick()
+        val plus = "new-session-$id"
+        val alerts = "orca-alert-switch-$id"
+        waitFor(hasTestTag(plus))
+        compose.onNodeWithTag(start).assertDoesNotExist()
+        compose.onNodeWithTag(alerts).assertDoesNotExist()
+        fun menu() {
+            compose.onNodeWithTag(plus).performScrollTo().performClick()
+            waitFor(hasTestTag(start) and isEnabled())
+            compose.onNodeWithTag("new-orca-$id").assertIsEnabled()
+            compose.onNodeWithTag("new-tmux-$id").assertIsEnabled()
+        }
+        fun back() {
+            InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            compose.waitForIdle()
+        }
+        if (agent == "codex") {
+            menu()
+            compose.onNodeWithTag("new-orca-$id").performClick()
+            waitFor(hasTestTag("create-orca-terminal") and isEnabled())
+            back()
+        }
+        val attempts = if (agent == "codex") 10 else 1
+        repeat(attempts) { index ->
+            menu()
+            compose.onNodeWithTag(start).performClick()
+            waitFor(hasTestTag("chat-first") or hasTestTag("chat-start-error"))
+            compose.onNodeWithTag("chat-start-error").assertDoesNotExist()
+            if (index % 2 == 0) {
+                // Codex may return origin=unknown with no model list. Both states allow server defaults.
+                val settled = hasTestTag("chat-model") or hasTestTag("chat-model-default")
+                compose.waitUntil(40_000) { compose.onAllNodes(settled).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("chat-model-loading").assertDoesNotExist()
+                compose.onNodeWithTag("chat-start-error").assertDoesNotExist()
+                compose.onNodeWithTag("chat-create").assertIsEnabled()
+            }
+            if (index + 1 < attempts) back()
+        }
         if (agent != "codex") {
             compose.onNodeWithTag("chat-agent").performScrollTo().performClick()
-            compose.onNodeWithTag("chat-agent-$agent").performClick()
+            compose.onNodeWithTag("chat-agent-claude").assertExists()
+            if (OrcaAuthStore(compose.activity).record(id)?.appVersion == "1.4.300") {
+                compose.onNodeWithTag("chat-agent-kiro").performScrollTo().performClick()
+                waitFor(hasTestTag("chat-start-error"))
+                compose.onNodeWithTag("chat-create").assertIsNotEnabled()
+                compose.onNodeWithTag("chat-agent").performScrollTo().performClick()
+            }
+            compose.onNodeWithTag("chat-agent-$agent").performScrollTo().performClick()
         }
         waitFor(hasTestTag("chat-first"))
+        compose.onNodeWithTag("chat-start-error").assertDoesNotExist()
         compose.onNodeWithTag("chat-permission").assertTextContains(compose.activity.getString(R.string.chat_ask))
         compose.onNodeWithTag("chat-permission").performScrollTo().performClick()
         compose.onNodeWithTag("chat-permission-full").performClick()
@@ -52,6 +95,7 @@ class OrcaUiProbeTest {
         compose.onNodeWithTag("chat-permission").performScrollTo().performClick()
         compose.onNodeWithTag("chat-permission-ask").performClick()
         if (agent == "opencode") {
+            waitFor(hasTestTag("chat-model"))
             compose.onNodeWithTag("chat-model").performScrollTo().performClick()
             compose.onNodeWithTag("chat-model-fixture/fixture").performClick()
         }
@@ -102,7 +146,7 @@ class OrcaUiProbeTest {
         compose.onNodeWithTag("chat-manage").performClick()
         compose.onNodeWithTag("chat-delete").performClick()
         compose.onNodeWithTag("chat-delete-confirm").performClick()
-        waitFor(hasTestTag(start))
+        waitFor(hasTestTag(plus))
         assertFalse(store.recent().any { it.isChat && it.orcaHandle == created.orcaHandle })
         compose.onNodeWithTag("orca-$id-${created.orcaHandle}").assertDoesNotExist()
     }
@@ -224,8 +268,8 @@ class OrcaUiProbeTest {
         fun arg(key: String) = checkNotNull(InstrumentationRegistry.getArguments().getString(key))
         val cli = File(arg("orcaCLI"))
         val profile = ServerProfile(name = "Orca UI", host = "127.0.0.1", port = arg("fixturePort").toInt(),
-            user = arg("fixtureUser"), path = "tmux", keyAuthentication = true,
-            enableTmux = false, enableOrca = true, orcaPort = arg("orcaPORT").toInt(),
+            user = arg("fixtureUser"), path = arg("fixtureTmux"), keyAuthentication = true,
+            enableTmux = InstrumentationRegistry.getArguments().getString("chatcodex") != null, enableOrca = true, orcaPort = arg("orcaPORT").toInt(),
             orcaCliPath = cli.path, orcaDataDir = cli.parentFile!!.parentFile!!.parentFile!!.path)
         val store = ServerProfiles(compose.activity)
         val auth = OrcaAuthStore(compose.activity)
@@ -261,9 +305,11 @@ class OrcaUiProbeTest {
             if (chats.isNotEmpty()) {
                 for ((agent, _) in chats) verifyNewChat(store, id, agent)
                 if (changes) {
-                    waitFor(hasTestTag("orca-alert-switch"))
-                    compose.onNodeWithTag("orca-alert-switch").performScrollTo().performClick()
-                    compose.onNodeWithTag("orca-alert-switch").assertIsOn()
+                    compose.onNodeWithTag("settings").performClick()
+                    waitFor(hasTestTag("orca-alert-switch-$id"))
+                    compose.onNodeWithTag("orca-alert-switch-$id").performScrollTo().performClick()
+                    compose.onNodeWithTag("orca-alert-switch-$id").assertIsOn()
+                    compose.onNodeWithTag("settings-back").performClick()
                 }
                 for ((agent, session) in chats) {
                     if (changes && android.os.Build.VERSION.SDK_INT >= 33) {

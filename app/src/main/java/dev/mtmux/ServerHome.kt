@@ -66,7 +66,7 @@ private class HomeRefresh {
                           onOrcaCleared: (String) -> Unit = {},
                           onOpenOrca: (ServerProfile, InventoryItem) -> Unit = { _, _ -> },
                           reminders: @Composable () -> Unit = {},
-                          reminderSetting: @Composable (ServerProfile, Boolean) -> Unit = { _, _ -> }) {
+                          reminderSettings: @Composable (List<ServerProfile>) -> Unit = {}) {
     val context = LocalContext.current
     val privacySettings = remember { PrivacyDisplay(context) }
     val store = remember { ServerProfiles(context) }; val cache = remember { ServerCache(context) }
@@ -556,7 +556,14 @@ private class HomeRefresh {
                 AppSettings(onBack={page="home"},pool=warmConnections,appearance=appearance,onAppearance=onAppearance,
                     palette=palette,onPalette=onPalette,privacy=privacyDisplay,onPrivacy=onPrivacyDisplay,
                     font=font,onFont={font=it;preferences()},speed=speed,onSpeed={speed=it;preferences()},
-                    touch=touch,onTouch={touch=it;preferences()})
+                    touch=touch,onTouch={touch=it;preferences()}, reminderSettings = {
+                        reminderSettings(profiles.filter { profile ->
+                            profile.enableOrca && orcaAuth.record(profile.id)?.let { record ->
+                                !record.revoked && record.verifiedRouteRevision == store.orcaTargetRevision(profile) &&
+                                    orcaAuth.conflictingProfiles(profile.id).isEmpty()
+                            } == true
+                        })
+                    })
             }
             else -> Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal=12.dp)) {
                 val settingsLabel=stringResource(R.string.settings_title); val addServerLabel=stringResource(R.string.home_add_server)
@@ -780,8 +787,17 @@ private class HomeRefresh {
                                     }
                                 }
                                 AppIconButton(UiSymbol.TERMINAL,openSshLabel,{open(profile,null)},Modifier.testTag("ssh-${profile.id}"),tone=IconTone.ACCENT)
-                                if (profile.enableTmux) AppIconButton(UiSymbol.PLUS,stringResource(R.string.home_new_tmux),{requestNewTmux(profile)},Modifier.testTag("new-tmux-${profile.id}"),enabled=!tmuxBlocked)
-                                else if (profile.enableOrca) AppIconButton(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{creatingOrca = profile to orcaState.snapshot?.workspaces.orEmpty()},Modifier.testTag("new-orca-${profile.id}"),enabled=orcaState.state == BackendConnectionState.READY && orcaState.canCreate && !orcaState.snapshot?.workspaces.isNullOrEmpty())
+                                if (profile.enableOrca) {
+                                    ServerCreateMenu(profile, orcaState, tmuxBlocked,
+                                        onTmux = { requestNewTmux(profile) },
+                                        onShell = { creatingOrca = profile to it },
+                                        onChat = { startingChat = profile to it },
+                                        onPair = { orcaDialogProfile = profile },
+                                        onRefresh = { refreshOrca(profile, automatic = false, forceInterval = true) })
+                                } else if (profile.enableTmux) {
+                                    AppIconButton(UiSymbol.PLUS, stringResource(R.string.home_new_tmux), { requestNewTmux(profile) },
+                                        Modifier.testTag("new-tmux-${profile.id}"), enabled = !tmuxBlocked)
+                                }
                                 AppIconButton(UiSymbol.REFRESH,refreshServerLabel,{refresh(profile)},Modifier.testTag("refresh-${profile.id}"),enabled=!anyRefreshing) {
                                     if(anyRefreshing) CircularProgressIndicator(Modifier.size(15.dp),strokeWidth=2.dp)
                                     else AppIcon(UiSymbol.REFRESH,modifier=Modifier.size(17.dp),tint=if((state.error!=null && state.challenge==null) || orcaState.error!=null) StatusColors.attention() else LocalContentColor.current)
@@ -837,8 +853,6 @@ private class HomeRefresh {
                                         HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
                                         Text(stringResource(R.string.orca_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.primary)
                                     }
-                                    reminderSetting(profile, !orcaState.identityConflict &&
-                                        orcaState.state == BackendConnectionState.READY)
                                     if (orcaState.identityConflict) {
                                         NoticeStrip(stringResource(R.string.orca_identity_conflict), Tone.DANGER, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
                                     }
@@ -860,14 +874,6 @@ private class HomeRefresh {
                                     if (orcaState.snapshot != null && (stale || !orcaState.snapshot.complete)) {
                                         Text(stringResource(if (orcaState.snapshot.complete) R.string.orca_cached else R.string.orca_partial),
                                             Modifier.padding(horizontal=16.dp), style=MaterialTheme.typography.labelSmall)
-                                    }
-                                    if (orcaState.canStartChat && orcaState.state == BackendConnectionState.READY) {
-                                        val local = orcaState.snapshot?.workspaces.orEmpty().filter { it.executionHost.isLocalServer }
-                                        if (local.isNotEmpty()) TextButton({ startingChat = profile to local },
-                                            Modifier.padding(horizontal = 8.dp).testTag("new-chat-${profile.id}")) {
-                                            AppIcon(UiSymbol.PLUS, modifier = Modifier.size(16.dp))
-                                            Text(stringResource(R.string.chat_start_new))
-                                        }
                                     }
                                     val orcaItems = orcaState.snapshot?.items.orEmpty().filter { item ->
                                         search.isEmpty() || folderMatch || profile.matchesSearch(search) ||
@@ -929,10 +935,6 @@ private class HomeRefresh {
                                     trailing=lastDoctor?.let { stringResource(R.string.doctor_last_checked,java.text.SimpleDateFormat("HH:mm",java.util.Locale.ROOT).format(java.util.Date(it))) })
                             }
                             if (profile.enableOrca) {
-                                val orcaWorkspaces = orcaState.snapshot?.workspaces.orEmpty()
-                                if (orcaState.state == BackendConnectionState.READY && orcaState.canCreate && orcaWorkspaces.isNotEmpty()) {
-                                    SheetAction(UiSymbol.PLUS,stringResource(R.string.orca_new_terminal),{menu=null;creatingOrca = profile to orcaWorkspaces},Modifier.testTag("new-orca-menu-${profile.id}"))
-                                }
                                 SheetAction(UiSymbol.SERVER,stringResource(R.string.orca_menu_auth),{menu=null;orcaDialogProfile=profile},Modifier.testTag("orca-auth-${profile.id}"),highlighted=!profile.enableTmux)
                             }
                             SheetAction(UiSymbol.EDIT,stringResource(R.string.home_edit_server),{menu=null;edit=profile;page="edit"})
@@ -1089,5 +1091,47 @@ private class HomeRefresh {
         dismiss=DialogAction(stringResource(if(item.changed) R.string.common_close else R.string.common_cancel),onDismiss)) {
         route?.let { RouteChips(it) }
         FingerprintBlock(item.endpoint.substringBefore("|via:"),item.fingerprint,valueTag=fingerprintTag)
+    }
+}
+
+@Composable
+private fun ServerCreateMenu(
+    profile: ServerProfile, row: OrcaRow, tmuxBlocked: Boolean, onTmux: () -> Unit,
+    onShell: (List<WorkspaceRef>) -> Unit, onChat: (List<WorkspaceRef>) -> Unit,
+    onPair: () -> Unit, onRefresh: () -> Unit
+) {
+    var expanded by remember(profile.id) { mutableStateOf(false) }
+    Box {
+        AppIconButton(UiSymbol.PLUS, stringResource(R.string.home_new_session), { expanded = true },
+            Modifier.testTag("new-session-${profile.id}"))
+        DropdownMenu(expanded, { expanded = false }, shape = RoundedCornerShape(14.dp)) {
+            val local = row.snapshot?.workspaces.orEmpty().filter { it.executionHost.isLocalServer }
+            val ready = row.state == BackendConnectionState.READY && !row.identityConflict && local.isNotEmpty()
+            if (profile.enableTmux) {
+                DropdownMenuItem(text = { Text(stringResource(R.string.home_new_tmux)) },
+                    leadingIcon = { AppIcon(UiSymbol.TERMINAL) }, enabled = !tmuxBlocked,
+                    modifier = Modifier.testTag("new-tmux-${profile.id}"), onClick = { expanded = false; onTmux() })
+                HorizontalDivider()
+            }
+            DropdownMenuItem(text = { Text(stringResource(R.string.chat_start_new)) },
+                leadingIcon = { AppIcon(UiSymbol.SPARKLE) }, enabled = ready && row.canStartChat,
+                modifier = Modifier.testTag("new-chat-${profile.id}"), onClick = { expanded = false; onChat(local) })
+            DropdownMenuItem(text = { Text(stringResource(R.string.orca_new_terminal)) },
+                leadingIcon = { AppIcon(UiSymbol.TERMINAL) }, enabled = ready && row.canCreate,
+                modifier = Modifier.testTag("new-orca-${profile.id}"), onClick = { expanded = false; onShell(local) })
+            if (!ready || !row.canStartChat || !row.canCreate) {
+                val pair = row.identityConflict || row.state == BackendConnectionState.PAIRING_REQUIRED ||
+                    row.state == BackendConnectionState.REVOKED
+                val action = when {
+                    pair -> R.string.orca_menu_auth
+                    row.refreshing -> R.string.orca_syncing
+                    row.state == BackendConnectionState.READY && local.isEmpty() -> R.string.orca_no_workspaces
+                    else -> R.string.orca_refresh_list
+                }
+                DropdownMenuItem(text = { Text(stringResource(action)) }, enabled = !row.refreshing,
+                    leadingIcon = { AppIcon(if (pair) UiSymbol.KEY else UiSymbol.REFRESH) },
+                    onClick = { expanded = false; if (pair) onPair() else onRefresh() })
+            }
+        }
     }
 }

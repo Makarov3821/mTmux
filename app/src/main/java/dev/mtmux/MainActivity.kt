@@ -1464,8 +1464,8 @@ class MainActivity : AppCompatActivity() {
                         terminalView?.font(font);terminalView?.scrollSensitivity(speed);terminalView?.remoteTouch(touch)
                     }, onOrcaCleared = ::clearOrcaReferences, onOpenOrca = ::openItem,
                         reminders = { OrcaInbox(alerts, privacyDisplay) { pendingAlert = it } },
-                        reminderSetting = { profile, ready ->
-                            if (ready || alerts.enabled(profile.id)) OrcaAlertSetting(alerts, profile)
+                        reminderSettings = { hosts ->
+                            OrcaAlertSettings(alerts, hosts, privacyDisplay)
                         })
                 }
                 if (showDetails) ProtectSensitiveContent()

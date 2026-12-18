@@ -22,7 +22,8 @@ import dev.mtmux.core.WarmConnectionPool
 @Composable fun AppSettings(onBack: () -> Unit, pool: WarmConnectionPool<SshClient>,
     appearance: AppAppearance, onAppearance: (AppAppearance) -> Unit, palette: AppPalette, onPalette: (AppPalette) -> Unit,
     privacy: Boolean, onPrivacy: (Boolean) -> Unit, font: Int, onFont: (Int) -> Unit,
-    speed: Float, onSpeed: (Float) -> Unit, touch: Boolean, onTouch: (Boolean) -> Unit) {
+    speed: Float, onSpeed: (Float) -> Unit, touch: Boolean, onTouch: (Boolean) -> Unit,
+    reminderSettings: @Composable () -> Unit = {}) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal=12.dp)) {
         Row(Modifier.fillMaxWidth().height(56.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(4.dp)) {
             AppIconButton(UiSymbol.BACK,stringResource(R.string.common_back),onBack,Modifier.testTag("settings-back"),tone=IconTone.PLAIN,iconSize=22.dp)
@@ -49,6 +50,7 @@ import dev.mtmux.core.WarmConnectionPool
                 SettingRow(stringResource(R.string.settings_touch),icon=UiSymbol.HAND) { Switch(touch,onTouch) }
                 ScrollSpeedControl(speed,onSpeed,"settings-speed")
             }
+            reminderSettings()
             VoiceSendSettings()
             BentoCard(title=stringResource(R.string.settings_preview)) { PreviewSettings() }
             BentoCard(title=stringResource(R.string.settings_privacy)) {

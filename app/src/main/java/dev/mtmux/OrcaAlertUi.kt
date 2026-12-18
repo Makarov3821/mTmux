@@ -17,19 +17,25 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 @Composable
-internal fun OrcaAlertSetting(alerts: OrcaAlerts, profile: ServerProfile) {
+internal fun OrcaAlertSettings(alerts: OrcaAlerts, hosts: List<ServerProfile>, privateMode: Boolean) {
+    if (hosts.isEmpty()) return
     val context = LocalContext.current
-    val enabled = alerts.enabled(profile.id)
-    Column(Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.orca4_alerts), style = MaterialTheme.typography.labelLarge)
-                Text(stringResource(if (alerts.offline[profile.id] == true) R.string.orca4_retrying else R.string.orca4_hint),
-                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    val privacy = remember(context) { PrivacyDisplay(context) }
+    BentoCard(title = stringResource(R.string.orca4_alerts)) {
+        Text(stringResource(R.string.orca4_hint), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
+        hosts.forEach { profile -> key(profile.id) {
+            val enabled = alerts.enabled(profile.id)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(privacy.label(profile, privateMode), style = MaterialTheme.typography.titleSmall)
+                    if (enabled && alerts.offline[profile.id] == true) Text(stringResource(R.string.orca4_retrying),
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Switch(enabled, { alerts.enable(profile.id, it) }, Modifier.testTag("orca-alert-switch-${profile.id}"))
             }
-            Switch(enabled, { alerts.enable(profile.id, it) }, Modifier.testTag("orca-alert-switch"))
-        }
-        if (enabled && Build.VERSION.SDK_INT >= 33) {
+        } }
+        if (hosts.any { alerts.enabled(it.id) } && Build.VERSION.SDK_INT >= 33) {
             val permission = Manifest.permission.POST_NOTIFICATIONS
             var granted by remember { mutableStateOf(context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED) }
             val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }

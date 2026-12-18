@@ -570,7 +570,7 @@
     <string name="orca_mode_phone_fit">Phone fit</string>
     <string name="orca_restore_desktop">Restore desktop size</string>
     <string name="orca_mode_failed">Could not switch Orca control mode.</string>
-    <string name="orca_new_terminal">New Orca terminal</string>
+    <string name="orca_new_terminal">Orca blank terminal</string>
     <string name="orca_new_terminal_workspace">Workspace</string>
     <string name="orca_new_terminal_title">Terminal title</string>
     <string name="orca_new_terminal_create">Create and open</string>
@@ -679,12 +679,12 @@
     <string name="orca4_no_text">No text differences</string>
     <string name="orca4_notify">Allow system notifications</string>
     <string name="orca4_eof"> · No trailing newline</string>
-    <string name="chat_start_new">New Agent chat</string>
+    <string name="chat_start_new">Orca agent chat</string>
     <string name="chat_start">Start chat</string>
     <string name="chat_launching">Starting…</string>
     <string name="chat_checking">Checking available options…</string>
     <string name="chat_unsupported">Cannot start this Agent here. Check the server version and Agent installation.</string>
-    <string name="chat_start_error">Could not verify the server, workspace or options. Refresh and try again.</string>
+    <string name="chat_start_error">Could not load launch options. Refresh Orca and try again.</string>
     <string name="chat_pending_start">This chat may already exist. Check the original session before starting another.</string>
     <string name="chat_check_start">Check original chat</string>
     <string name="chat_forget_start">Dismiss this record</string>
@@ -711,4 +711,17 @@
     <string name="chat_upload_error">Upload interrupted. Message not sent. Tap send to retry or select another file.</string>
     <string name="chat_attachment">Attachment</string>
     <string name="chat_uploading">Uploading attachment</string>
+    <string name="home_new_session">New session</string>
+    <string name="orca_refresh_list">Refresh Orca</string>
+    <string name="chat_agent">Agent</string>
+    <string name="chat_workspace_changed">Workspace unavailable or changed. Refresh Orca and select it again.</string>
+    <string name="chat_agents_error">Could not load the list of chat agents.</string>
+    <string name="chat_version">This server version does not support verified chat creation.</string>
+    <string name="chat_connect_error">Orca connection interrupted or timed out. Please retry.</string>
+    <string name="chat_start_unconfirmed">Could not confirm creation. Check the original session before starting another.</string>
+    <string name="chat_models_unavailable">Model list unavailable. You can still use the server default.</string>
+    <string name="chat_models_loading">Loading models… You can start with the server default.</string>
+    <string name="chat_cli_missing">This agent is not installed on the server. Choose another agent.</string>
+    <string name="chat_sign_in">Sign in to this agent on the server, then retry.</string>
+    <string name="chat_option_changed">Could not confirm the selected model or settings. Reload the options and try again.</string>
 </resources>

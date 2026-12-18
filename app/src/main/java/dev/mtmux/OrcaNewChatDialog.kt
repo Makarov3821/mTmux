@@ -17,6 +17,7 @@ import dev.mtmux.core.*
 import dev.mtmux.orca.*
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.*
+import java.io.IOException
 import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -83,18 +84,22 @@ internal fun OrcaNewChatDialog(
     var ssh by remember { mutableStateOf<SshClient?>(null) }
     var pending by remember { mutableStateOf(auth.pendingLaunch(profile.id)) }
     var work by remember { mutableStateOf(workspaces.first()) }
-    var agent by remember { mutableStateOf("codex") }
-    var choices by remember(work, agent) { mutableStateOf<LaunchChoices?>(null) }
-    var model by remember(work, agent) { mutableStateOf("") }
-    var effort by remember(work, agent, model) { mutableStateOf("") }
-    var full by remember(work, agent) { mutableStateOf(false) }
+    var preferred by remember { mutableStateOf<String?>(null) }
+    var refresh by remember { mutableIntStateOf(0) }
+    var active by remember { mutableStateOf(false) }
+    var form by remember(active, work, preferred, refresh) { mutableStateOf<LaunchForm?>(null) }
+    var problem by remember(active, work, preferred, refresh) { mutableStateOf<UiText?>(null) }
+    var loadingModels by remember(active, work, preferred, refresh) { mutableStateOf(false) }
+    var preflight by remember { mutableStateOf<Job?>(null) }
+    val agent = form?.agent ?: preferred
+    val choices = form?.choices
+    var model by remember(active, work, agent, refresh) { mutableStateOf("") }
+    var effort by remember(active, work, agent, refresh, model) { mutableStateOf("") }
+    var full by remember(active, work, agent, refresh) { mutableStateOf(false) }
     var confirmed by remember(work, agent, full) { mutableStateOf(false) }
     var prompt by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
-    var problem by remember { mutableStateOf<Int?>(null) }
     var checkForget by remember { mutableStateOf(false) }
-    var refresh by remember { mutableIntStateOf(0) }
-    var active by remember { mutableStateOf(false) }
 
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -141,34 +146,83 @@ internal fun OrcaNewChatDialog(
         }
     }
 
-    fun failed(error: Exception) {
+    fun failed(error: Exception, event: DebugLog.Event) {
         if (error is CancellationException) throw error
+        DebugLog.event(event, error = error)
         if (error is OrcaAuthRejectedException && auth.markRevoked(profile.id, record.authGeneration, OrcaInventoryCache(context))) {
             store.forgetOrca(profile.id)
             onRevoked()
-        } else problem = if (error is ChatRefused && pending == null) R.string.chat_unsupported else R.string.chat_start_error
+        } else problem = when {
+            pending != null -> uiText(R.string.chat_start_unconfirmed)
+            error is LaunchAgentUnavailable -> uiText(if (error.signInRequired) R.string.chat_sign_in else R.string.chat_cli_missing)
+            error is LaunchWorkspaceChanged -> uiText(R.string.chat_workspace_changed)
+            error is LaunchVersionUnsupported || error is OrcaIncompatibleVersionException -> uiText(R.string.chat_version)
+            error is ChatTargetLost -> uiText(R.string.orca_route_changed)
+            error is ChatRefused && busy && model.isNotEmpty() -> uiText(R.string.chat_option_changed)
+            error is ChatRefused -> uiText(R.string.chat_unsupported)
+            error is RpcRejectedException -> uiText(when (error.method) {
+                "worktree.list" -> R.string.chat_workspace_changed
+                "agentSession.agents" -> R.string.chat_agents_error
+                "agentSession.createSupport" -> R.string.chat_unsupported
+                else -> R.string.chat_start_error
+            })
+            error is IOException -> uiText(R.string.chat_connect_error)
+            error is ConnectionFailure || error is CodedError || error is AppError -> errorText(error)
+            else -> uiText(R.string.chat_start_error)
+        }
     }
 
-    LaunchedEffect(active, work, agent, refresh, pending) {
+    DisposableEffect(work, preferred, refresh) {
+        onDispose { ssh?.cancel() }
+    }
+
+    LaunchedEffect(active, work, preferred, refresh, pending) {
         if (!active || pending != null || busy) return@LaunchedEffect
         val selected = work
-        val provider = agent
-        choices = null
-        problem = null
+        val provider = preferred
+        val reader = this
+        preflight = coroutineContext.job
+        suspend fun load() = connect { launcher ->
+            launcher.options(selected, provider) { progress ->
+                reader.launch(Dispatchers.Main.immediate) {
+                    if (form?.choices == null && problem == null && valid()) {
+                        form = progress
+                        loadingModels = progress.choices != null
+                    }
+                }
+            }
+        }
         try {
-            val result = connect { it.choices(selected, provider) }
-            if (valid() && work == selected && agent == provider) choices = result
-        } catch (error: Exception) { failed(error) }
+            // Only retry the read-only preflight. A create without a receipt must be reconciled.
+            val result = try { load() } catch (_: IOException) {
+                delay(350)
+                load()
+            }
+            ensureActive()
+            if (!valid()) throw ChatTargetLost()
+            loadingModels = false
+            form = result
+            problem = if (result.choices == null) uiText(R.string.chat_unsupported) else null
+        } catch (error: Exception) {
+            ensureActive()
+            loadingModels = false
+            form = form?.copy(choices = null)
+            failed(error, DebugLog.Event.ORCA_OPTIONS_FAILED)
+        }
     }
 
     fun submit() {
-        if (busy || !valid()) return
+        if (busy || pending == null && (form?.choices == null || full && !confirmed)) return
+        if (!valid()) { problem = uiText(R.string.orca_route_changed); return }
         val prior = pending
         val target = if (prior == null) work else workspaces.singleOrNull { PendingLaunch.digest(it) == prior.workspace }
-        if (target == null) { problem = R.string.chat_start_error; return }
+        if (target == null) { problem = uiText(R.string.chat_workspace_changed); return }
         val text = prompt
         val options = LaunchOptions(model.ifEmpty { null }, effort.ifEmpty { null }, full)
-        val receipt = prior ?: PendingLaunch(agent, PendingLaunch.digest(target), LaunchId.fresh(text.isNotBlank()))
+        val receipt = prior ?: PendingLaunch(form?.agent ?: return, PendingLaunch.digest(target), LaunchId.fresh(text.isNotBlank()))
+        preflight?.cancel()
+        ssh?.cancel()
+        loadingModels = false
         busy = true
         problem = null
         scope.launch(Dispatchers.Main) {
@@ -185,7 +239,7 @@ internal fun OrcaNewChatDialog(
                 }
             } catch (error: Exception) {
                 pending = auth.pendingLaunch(profile.id)
-                failed(error)
+                failed(error, if (prior == null) DebugLog.Event.ORCA_LAUNCH_FAILED else DebugLog.Event.ORCA_RECOVERY_FAILED)
             } finally {
                 busy = false
                 if (!alive.get()) pending = auth.pendingLaunch(profile.id)
@@ -215,13 +269,31 @@ internal fun OrcaNewChatDialog(
                 it.id to listOfNotNull(it.projectName, privacy.maskPath(it.name, privateMode), it.branch,
                     it.id.takeLast(6)).joinToString(" · ")
             }, !busy, "chat-workspace") { id -> work = workspaces.single { it.id == id } }
-            LaunchMenu("Agent", agent, listOf("codex" to "Codex", "opencode" to "OpenCode"), !busy, "chat-agent") { agent = it }
+            form?.let { loaded ->
+                LaunchMenu(stringResource(R.string.chat_agent), loaded.agent, loaded.agents.map { id ->
+                    id to when (id) {
+                        "codex" -> "Codex"
+                        "opencode" -> "OpenCode"
+                        "claude" -> "Claude Code"
+                        "kiro" -> "Kiro"
+                        else -> id
+                    }
+                }, !busy, "chat-agent") { if (it != loaded.agent) preferred = it }
+            }
             val available = choices
             if (available == null && problem == null) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 Text(stringResource(R.string.chat_checking))
             }
             if (available != null) {
+                if (loadingModels) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().testTag("chat-model-loading"))
+                    Text(stringResource(R.string.chat_models_loading), style = MaterialTheme.typography.bodySmall)
+                } else if (available.catalogUnavailable || available.models.isEmpty()) {
+                    Text(stringResource(R.string.chat_models_unavailable), Modifier.testTag("chat-model-default"),
+                        style = MaterialTheme.typography.bodySmall)
+                    TextButton({ model = ""; refresh++ }, enabled = !busy) { Text(stringResource(R.string.terminal_retry)) }
+                }
                 val default = "" to stringResource(R.string.chat_server_default)
                 if (available.models.isNotEmpty()) LaunchMenu(stringResource(R.string.chat_model), model,
                     listOf(default) + available.models.map { it.id to it.label }, !busy, "chat-model") { model = it }
@@ -243,8 +315,8 @@ internal fun OrcaNewChatDialog(
             }
         }
         problem?.let {
-            Text(stringResource(it), color = MaterialTheme.colorScheme.error)
-            if (previous == null) TextButton({ refresh++ }, enabled = !busy) { Text(stringResource(R.string.terminal_retry)) }
+            Text(it.string(), Modifier.testTag("chat-start-error"), color = MaterialTheme.colorScheme.error)
+            if (previous == null) TextButton({ model = ""; refresh++ }, enabled = !busy) { Text(stringResource(R.string.terminal_retry)) }
         }
     }
     if (checkForget && previous != null) AppDialog(onDismiss = { checkForget = false },
