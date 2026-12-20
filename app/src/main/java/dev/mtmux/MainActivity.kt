@@ -81,6 +81,7 @@ class MainActivity : AppCompatActivity() {
     private val draft = TerminalDraft()
     private val voiceDraftTargets = mutableStateMapOf<String,Boolean>()
     private var draftTarget by mutableStateOf("")
+    private var requestedOrcaMode = OrcaControlMode.PHONE_FIT
     private var orcaControlMode by mutableStateOf(OrcaControlMode.VIEW_ONLY)
     private var orcaTarget by mutableStateOf<RecentTask?>(null)
     private var orcaRemoteCols by mutableIntStateOf(0)
@@ -205,8 +206,54 @@ class MainActivity : AppCompatActivity() {
     private fun applyOrcaGeometry() {
         terminalView?.viewOnly(orcaTerminal != null && orcaControlMode == OrcaControlMode.VIEW_ONLY)
         val fixed = orcaTerminal != null && orcaControlMode != OrcaControlMode.PHONE_FIT && orcaRemoteCols > 0 && orcaRemoteRows > 0
-        if (fixed) terminalView?.fixedGeometry(orcaRemoteCols, orcaRemoteRows)
+        if (fixed) terminalView?.fixedGeometry(orcaRemoteCols, orcaRemoteRows, fitWidth = requestedOrcaMode != OrcaControlMode.TAKE_INPUT)
         else terminalView?.fixedGeometry(0, 0)
+    }
+
+    // Render the initial snapshot at its source dimensions before changing the PTY.
+    // A failed fit must not take a successfully opened input session down with it.
+    private fun changeOrcaMode(live: OrcaLiveTerminal, mode: OrcaControlMode, initial: Boolean = false) {
+        val token = wireToken
+        val width = cols
+        val height = rows
+        orcaResizeJob?.cancel()
+        busy = true
+        scope.launch {
+            val applied = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (initial && mode == OrcaControlMode.PHONE_FIT)
+                        live.setControlMode(OrcaControlMode.TAKE_INPUT, width, height)
+                    live.setControlMode(mode, width, height)
+                }.isSuccess
+            }
+            if (token != wireToken || orcaTerminal !== live) return@launch
+            busy = false
+            orcaControlMode = live.currentControlMode
+            if (applied) requestedOrcaMode = mode
+            applyOrcaGeometry()
+            if (orcaControlMode == OrcaControlMode.PHONE_FIT && (cols != width || rows != height))
+                resizeOrca(live, cols, rows)
+            status = when {
+                uncertainDraftTarget == draftScopeKey -> TerminalStatus(uiText(R.string.status_orca_delivery_unknown), alert = true)
+                applied -> TerminalStatus(uiText(R.string.status_connected_orca))
+                initial && orcaControlMode == OrcaControlMode.VIEW_ONLY -> TerminalStatus(uiText(R.string.status_orca_view_only), alert = true)
+                orcaControlMode == OrcaControlMode.TAKE_INPUT && mode == OrcaControlMode.PHONE_FIT ->
+                    TerminalStatus(uiText(R.string.orca_fit_unavailable), alert = true)
+                else -> TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
+            }
+        }
+    }
+
+    private fun resizeOrca(live: OrcaLiveTerminal, width: Int, height: Int) {
+        orcaResizeJob?.cancel()
+        orcaResizeJob = scope.launch {
+            delay(120)
+            if (orcaTerminal !== live || orcaControlMode != OrcaControlMode.PHONE_FIT || busy) return@launch
+            val ok = withContext(Dispatchers.IO) { runCatching { live.resize(width, height) }.getOrDefault(false) }
+            if (!ok && orcaTerminal === live && orcaControlMode == OrcaControlMode.PHONE_FIT && !busy) {
+                status = TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
+            }
+        }
     }
 
     private fun disconnect(message: TerminalStatus = TerminalStatus(uiText(R.string.status_disconnected)), clear: Boolean = false) {
@@ -614,6 +661,8 @@ class MainActivity : AppCompatActivity() {
                             status = if (uncertainDraftTarget == draftScopeKey)
                                 TerminalStatus(uiText(R.string.status_orca_delivery_unknown), alert = true)
                             else TerminalStatus(uiText(R.string.status_connected_orca))
+                            if (live.writable && requestedOrcaMode != OrcaControlMode.VIEW_ONLY)
+                                changeOrcaMode(live, requestedOrcaMode, initial = true)
                             orcaTarget = savedTask
                             reconnectTarget = TaskConnection(profile, savedTask)
                             runCatching {
@@ -925,7 +974,8 @@ class MainActivity : AppCompatActivity() {
                 if (token == wireToken) result.fold({ terminalView?.latest(); reading = false }, { status = TerminalStatus(uiText(R.string.status_latest_failed), alert = true) })
             }
         }
-        fun openTask(profile: ServerProfile, task: RecentTask?, handedOff: SshClient? = null) {
+        fun openTask(profile: ServerProfile, task: RecentTask?, handedOff: SshClient? = null, resume: Boolean = false) {
+            if (!resume) requestedOrcaMode = OrcaControlMode.PHONE_FIT
             reconnectTarget = TaskConnection(profile, task)
             showConfig = false
             if (task?.isChat == true) {
@@ -1002,7 +1052,7 @@ class MainActivity : AppCompatActivity() {
             if (busy || wireToken.isNotEmpty() || !terminalReady) return
             val profile = profileStore.all().firstOrNull { selection.matches(it) }
             if (profile == null) { status = TerminalStatus(uiText(R.string.err_profile_changed), alert = true); recentTasks = profileStore.recent(); return }
-            openTask(profile, selection.task)
+            openTask(profile, selection.task, resume = true)
         }
         LaunchedEffect(terminalReady, showConfig, resumeAfterWebReload) {
             val selection = resumeAfterWebReload
@@ -1182,6 +1232,7 @@ class MainActivity : AppCompatActivity() {
                         },
                         onTerminal = { next ->
                             chatTask = null
+                            requestedOrcaMode = OrcaControlMode.PHONE_FIT
                             resumeAfterWebReload = TaskConnection(selected.profile, next)
                         })
                 } else BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))) {
@@ -1217,7 +1268,11 @@ class MainActivity : AppCompatActivity() {
                             Text((if (!connected && renderedBytes > 0 && !busy) stringResource(R.string.terminal_disconnected_short) + " · " else "") + taskName,
                                 style=MaterialTheme.typography.labelSmall.copy(fontSize=13.sp,lineHeight=17.sp,fontFamily=FontFamily.Monospace),color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
                         }
-                        AppIconButton(UiSymbol.KEYBOARD,keyboardLabel,{showTerminalKeyboard()},Modifier.testTag("terminal-keyboard"),enabled=keysEnabled,tone=IconTone.PLAIN,iconSize=20.dp)
+                        if (orcaTerminal != null && !busy && orcaControlMode == OrcaControlMode.VIEW_ONLY) {
+                            TextButton(onClick = { showTools = true }, modifier = Modifier.testTag("orca-view-only")) {
+                                Text(stringResource(R.string.orca_mode_view))
+                            }
+                        } else AppIconButton(UiSymbol.KEYBOARD,keyboardLabel,{showTerminalKeyboard()},Modifier.testTag("terminal-keyboard"),enabled=keysEnabled,tone=IconTone.PLAIN,iconSize=20.dp)
                         AppIconButton(UiSymbol.EDIT,stringResource(R.string.terminal_edit_text),{openEditor()},Modifier.testTag("terminal-editor"),enabled=terminalReady && !pastePending,
                             tone=if(editorOpen) IconTone.ACCENT else IconTone.PLAIN,iconSize=20.dp)
                         AppIconButton(UiSymbol.LATEST,latestLabel,{latest()},Modifier.testTag("terminal-latest"),tone=IconTone.PLAIN,iconSize=20.dp)
@@ -1241,17 +1296,8 @@ class MainActivity : AppCompatActivity() {
                                 cols = c; rows = r
                                 val live = orcaTerminal
                                 if (live != null) {
-                                    if (orcaControlMode == OrcaControlMode.PHONE_FIT) {
-                                        orcaResizeJob?.cancel()
-                                        orcaResizeJob = scope.launch(Dispatchers.IO) {
-                                            delay(120)
-                                            val ok = runCatching { live.resize(c, r) }.getOrDefault(false)
-                                            if (!ok) withContext(Dispatchers.Main) {
-                                                if (orcaTerminal === live && orcaControlMode == OrcaControlMode.PHONE_FIT)
-                                                    status = TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
-                                            }
-                                        }
-                                    }
+                                    if (orcaControlMode == OrcaControlMode.PHONE_FIT && !busy)
+                                        resizeOrca(live, c, r)
                                 } else {
                                     val current = client
                                     scope.launch(Dispatchers.IO) { runCatching { current?.resize(c, r) } }
@@ -1554,38 +1600,12 @@ class MainActivity : AppCompatActivity() {
                                 tag = { "orca-mode-${it.name}" },
                                 onSelect = { selectedMode ->
                                     if (selectedMode == orcaControlMode || busy) return@SegmentedChoice
-                                    val token = wireToken
-                                    busy = true
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) { runCatching { live.setControlMode(selectedMode, cols, rows) } }
-                                        if (token == wireToken && orcaTerminal === live) {
-                                            busy = false
-                                            res.fold({
-                                                orcaControlMode = selectedMode
-                                                applyOrcaGeometry()
-                                            }, {
-                                                status = TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
-                                            })
-                                        }
-                                    }
+                                    changeOrcaMode(live, selectedMode)
                                 }
                             )
                             if (orcaControlMode == OrcaControlMode.PHONE_FIT) {
                                 TextButton(enabled = !busy, onClick = {
-                                    val token = wireToken
-                                    busy = true
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) { runCatching { live.setControlMode(OrcaControlMode.TAKE_INPUT, cols, rows) } }
-                                        if (token == wireToken && orcaTerminal === live) {
-                                            busy = false
-                                            res.fold({
-                                                orcaControlMode = OrcaControlMode.TAKE_INPUT
-                                                applyOrcaGeometry()
-                                            }, {
-                                                status = TerminalStatus(uiText(R.string.orca_mode_failed), alert = true)
-                                            })
-                                        }
-                                    }
+                                    changeOrcaMode(live, OrcaControlMode.TAKE_INPUT)
                                 }) { Text(stringResource(R.string.orca_restore_desktop)) }
                             }
                         }

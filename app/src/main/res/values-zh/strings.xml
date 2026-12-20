@@ -557,6 +557,7 @@
     <string name="orca_mode_input">接管输入</string>
     <string name="orca_mode_phone_fit">手机适配</string>
     <string name="orca_restore_desktop">恢复桌面尺寸</string>
+    <string name="orca_fit_unavailable">暂时无法适配手机，仍可按桌面尺寸输入。</string>
     <string name="orca_mode_failed">无法切换 Orca 控制模式。</string>
     <string name="orca_new_terminal">Orca 空白终端</string>
     <string name="orca_new_terminal_workspace">工作区</string>

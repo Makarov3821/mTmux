@@ -136,7 +136,8 @@ class TerminalView(
     }
     fun viewOnly(enabled: Boolean) = js("setViewOnly($enabled)")
     fun resetScreen() = js("resetTerminal()")
-    fun fixedGeometry(cols: Int, rows: Int) = js("if(typeof setFixedGeometry==='function') setFixedGeometry($cols,$rows)")
+    fun fixedGeometry(cols: Int, rows: Int, fitWidth: Boolean = false) =
+        js("if(typeof setFixedGeometry==='function') setFixedGeometry($cols,$rows,$fitWidth)")
     fun paste(text: String, token: String) = js("pasteDraft(${JSONObject.quote(text)},${JSONObject.quote(token)})")
     fun sendDraft(text: String, token: String, id: String, enter: Boolean) =
         js("sendDraft(${JSONObject.quote(text)},${JSONObject.quote(token)},${JSONObject.quote(id)},$enter)")

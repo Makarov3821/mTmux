@@ -569,6 +569,7 @@
     <string name="orca_mode_input">Input</string>
     <string name="orca_mode_phone_fit">Phone fit</string>
     <string name="orca_restore_desktop">Restore desktop size</string>
+    <string name="orca_fit_unavailable">Phone fit is unavailable. You can still type at the desktop size.</string>
     <string name="orca_mode_failed">Could not switch Orca control mode.</string>
     <string name="orca_new_terminal">Orca blank terminal</string>
     <string name="orca_new_terminal_workspace">Workspace</string>

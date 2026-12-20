@@ -34,6 +34,40 @@ class OrcaUiProbeTest {
         }
     }
 
+    private fun evaluate(script: String): String {
+        val done = java.util.concurrent.CountDownLatch(1)
+        var result = ""
+        compose.runOnUiThread { terminal().evaluateJavascript(script) { result = it; done.countDown() } }
+        assertTrue(done.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        return result
+    }
+
+    private fun tapPreview(name: String, tag: String, prefix: String = "FILES ") {
+        val script = """
+            (() => {
+                const b = terminal.buffer.active, bounds = screen.getBoundingClientRect();
+                for (let row = terminal.rows - 1; row >= 0; row--) {
+                    const text = b.getLine(row + b.viewportY)?.translateToString(true);
+                    if (!text || !text.startsWith('$prefix')) continue;
+                    const col = text.indexOf('$name');
+                    if (col < 0) continue;
+                    return [(bounds.left + (col + 2.5) * bounds.width / terminal.cols) * devicePixelRatio,
+                            (bounds.top + (row + 0.5) * bounds.height / terminal.rows) * devicePixelRatio];
+                }
+                return null;
+            })()
+        """.trimIndent()
+        compose.waitUntil(10_000) { evaluate(script) != "null" }
+        val point = org.json.JSONArray(evaluate(script))
+        compose.onNodeWithTag("terminal-webview").performTouchInput {
+            click(androidx.compose.ui.geometry.Offset(point.getDouble(0).toFloat(), point.getDouble(1).toFloat()))
+        }
+        waitFor(hasTestTag("file-preview"))
+        waitFor(hasTestTag(tag))
+        compose.onNodeWithContentDescription(compose.activity.getString(R.string.common_close)).performClick()
+        compose.waitForIdle()
+    }
+
     private val changes get() = InstrumentationRegistry.getArguments().getString("orcaChanges") == "true"
 
     private fun verifyNewChat(store: ServerProfiles, id: String, agent: String) {
@@ -330,7 +364,9 @@ class OrcaUiProbeTest {
                         store.recent().firstOrNull()?.let { it.orcaHandle == handle && it.orcaIncarnationId.isNotBlank() } == true
                     }
                     compose.onNodeWithTag("terminal-tools").performClick()
-                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    waitFor(hasTestTag("orca-mode-PHONE_FIT") and isSelected())
+                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").performScrollTo().performClick()
+                    waitFor(hasTestTag("orca-mode-VIEW_ONLY") and isSelected())
                     verifyReview()
                     compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
                     InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
@@ -351,22 +387,31 @@ class OrcaUiProbeTest {
                     val first = checkNotNull(recent())
                     assertTrue(first.orcaIncarnationId.isNotBlank())
                     assertEquals(auth.generation(id), first.orcaGeneration)
-                    compose.onNodeWithTag("terminal-tools").performClick()
-                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
-                    for (mode in listOf("TAKE_INPUT", "PHONE_FIT", "TAKE_INPUT")) {
-                        val tag = "orca-mode-$mode"
-                        compose.onNodeWithTag(tag).performScrollTo().performClick()
-                        waitFor(hasTestTag(tag) and isSelected())
+                    waitFor(hasTestTag("terminal-keyboard") and isEnabled())
+                    compose.waitUntil(10_000) { evaluate("terminal.cols === fit.proposeDimensions().cols && !viewOnly") == "true" }
+                    val grid = evaluate("terminal.rows + ' ' + terminal.cols").trim('"')
+                    tapPreview("preview/guide.md", "preview-webview", "HISTORY ")
+                    compose.onNodeWithTag("terminal-keyboard").performClick()
+                    compose.runOnUiThread {
+                        fun findInput(root: android.view.View): DirectTerminalInput? {
+                            if (root is DirectTerminalInput) return root
+                            if (root is android.view.ViewGroup) for (i in 0 until root.childCount)
+                                findInput(root.getChildAt(i))?.let { return it }
+                            return null
+                        }
+                        val input = checkNotNull(findInput(compose.activity.window.decorView))
+                        val ime = checkNotNull(input.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+                        ime.commitText("echo 中文-\$((17*19))", 1)
+                        ime.performEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_NONE)
                     }
-                    InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
-                    compose.waitForIdle()
+                    waitForTerminalText(Regex("中文-323"), 10_000)
                     compose.onNodeWithTag("terminal-editor").performClick()
                     val stress = InstrumentationRegistry.getArguments().getString("orcaStress") == "true"
                     val command = if (stress) {
                         "printf '\\033[?1049h'; for i in {1..600}; do " +
                             "yes '负载😀-0123456789' | head -n 2400; echo PULSE-\$i; sleep 1; done; " +
                             "printf '\\033[?1049l'; echo UI-\$((17*13))"
-                    } else "echo UI-\$((17*13))"
+                    } else "cd preview && echo UI-\$((17*13))-\$(stty size) && echo FILES guide.md icon.svg image.png"
                     compose.onNodeWithTag("command-input").performTextInput(command)
                     compose.onNodeWithTag("insert-terminal").performClick()
                     compose.waitUntil(15_000) { compose.onAllNodesWithTag("command-input").fetchSemanticsNodes().isEmpty() }
@@ -385,6 +430,17 @@ class OrcaUiProbeTest {
                     }
                     val echo = Regex("UI-221")
                     waitForTerminalText(echo, if (stress) 120_000 else 15_000)
+                    if (!stress) {
+                        waitForTerminalText(Regex("UI-221-$grid"), 10_000)
+                        compose.runOnUiThread {
+                            val ime = compose.activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
+                            ime.hideSoftInputFromWindow(terminal().windowToken, 0)
+                        }
+                        compose.onNodeWithTag("terminal-latest").performClick()
+                        tapPreview("guide.md", "preview-webview")
+                        tapPreview("icon.svg", "preview-svg")
+                        tapPreview("image.png", "preview-image")
+                    }
                     fun verifyResume(previous: Long) {
                         compose.waitUntil(30_000) { (recent()?.usedAt ?: 0) > previous }
                         assertEquals(first.orcaIncarnationId, recent()?.orcaIncarnationId)
@@ -410,9 +466,22 @@ class OrcaUiProbeTest {
                         verifyResume(beforeReload)
                     }
                     compose.onNodeWithTag("terminal-tools").performClick()
-                    compose.onNodeWithTag("orca-mode-VIEW_ONLY").assertIsSelected()
+                    waitFor(hasTestTag("orca-mode-PHONE_FIT") and isSelected())
+                    for (mode in listOf("TAKE_INPUT", "PHONE_FIT", "VIEW_ONLY")) {
+                        val tag = "orca-mode-$mode"
+                        compose.onNodeWithTag(tag).performScrollTo().performClick()
+                        waitFor(hasTestTag(tag) and isSelected())
+                    }
                     InstrumentationRegistry.getInstrumentation().sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
                     compose.waitForIdle()
+                    compose.onNodeWithTag("terminal-key-Enter").assertIsNotEnabled()
+                    val beforeViewResume = checkNotNull(recent()).usedAt
+                    compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+                    compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
+                    verifyResume(beforeViewResume)
+                    waitFor(hasTestTag("orca-view-only"))
+                    compose.onNodeWithTag("terminal-key-Enter").assertIsNotEnabled()
+                    assertEquals("true", evaluate("viewOnly && screen.getBoundingClientRect().right <= innerWidth + 1"))
                 }
                 compose.onNodeWithTag("terminal-home").performClick()
             }

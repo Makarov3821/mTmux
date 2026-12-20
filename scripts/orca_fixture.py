@@ -45,6 +45,15 @@ def main():
         (work / "gone.txt").unlink()
         (work / "binary.bin").write_bytes(b"\0new")
         (work / "新 文件.md").write_text("# local preview\n")
+    if not args.chat_codex:
+        # The Android terminal probe changes directory before tapping relative links.
+        import base64
+        preview = work / "preview"
+        preview.mkdir()
+        (preview / "guide.md").write_text("# Orca terminal preview\n")
+        (preview / "icon.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><circle cx="16" cy="16" r="12"/></svg>')
+        (preview / "image.png").write_bytes(base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="))
     if args.chat_codex:
         import orca_chat_fixture
         model = orca_chat_fixture.install(home, env, args.chat_codex, args.chat_opencode)
@@ -67,6 +76,8 @@ def main():
             status = run("status")["runtime"]
             run("repo", "add", "--path", work, "--kind", "folder")
             command = 'export MTMUX_RUN=$$; echo G0-START-$$; sleep 3; echo G0-OFFLINE-$$'
+            if not args.chat_codex:
+                command += "; echo HISTORY preview/guide.md"
             terminal = run("terminal", "create", "--worktree", f"path:{work}", "--title", "mtmux-g0",
                            "--command", command)["terminal"]
             record = dict(cli=str(cli), port=args.port, runtime=status["runtimeId"],
