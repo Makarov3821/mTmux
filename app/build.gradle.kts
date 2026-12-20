@@ -14,8 +14,8 @@ android {
         applicationId = "dev.mtmux"
         minSdk = 26
         targetSdk = 36
-        versionCode = 51
-        versionName = "0.10.0.rc-2"
+        versionCode = 52
+        versionName = "0.10.0.rc-3"
         buildConfigField("String", "DISTRIBUTION_CHANNEL", "\"$distributionChannel\"")
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
