@@ -14,7 +14,7 @@
       const quoted=!!(match[1] || match[2]);
       const wrapper=quoted ? 0 : leadingWrapper(value);
       value=value.slice(wrapper);
-      if (!quoted && /^https?:/i.test(value)) {
+      if (!quoted && /^(?:https?|file):/i.test(value)) {
         value=value.replace(/[.,;!，。；！]+$/u,'');
         // Only remove an unmatched closing Markdown wrapper, not balanced URL parentheses.
         while(value.endsWith(')') && (value.match(/\)/g)||[]).length>(value.match(/\(/g)||[]).length) value=value.slice(0,-1);
@@ -78,6 +78,13 @@
         return range.start.y<=y && range.end.y>=y ? [{text:item.text,range}] : [];
       });
   }
+  // xterm 5.5 subtracts the transformed origin but uses unscaled cell sizes.
+  function gridPoint(screen,x,y) {
+    const box=screen.getBoundingClientRect();
+    const scale=box.width / screen.offsetWidth;
+    if(!scale || Math.abs(scale-1)<0.001) return {clientX:x,clientY:y};
+    return {clientX:box.left+(x-box.left)/scale,clientY:box.top+(y-box.top)/scale};
+  }
   function install(terminal,screen,onOpen) {
     let osc=null;
     let painted=true;
@@ -97,7 +104,6 @@
         requestAnimationFrame(()=>requestAnimationFrame(()=>{painted=true;}));
       },
       hit(x,y) {
-        if(!painted) return {uri:null,pending:true};
         const box=screen.getBoundingClientRect();
         if(x<box.left || x>=box.right || y<box.top || y>=box.bottom) return null;
         const col=Math.floor((x-box.left)/(box.width/terminal.cols))+1;
@@ -108,13 +114,16 @@
         // Linkifier caches the last cell even after mouseleave. Move off it first so
         // a second probe of the same touch cell invokes the public hover callback.
         const otherX=col===1 ? x+box.width/terminal.cols : x-box.width/terminal.cols;
-        screen.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:otherX,clientY:y,buttons:1}));
-        screen.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,clientX:x,clientY:y,buttons:1}));
+        screen.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,...gridPoint(screen,otherX,y),buttons:1}));
+        screen.dispatchEvent(new MouseEvent('mousemove',{bubbles:true,...gridPoint(screen,x,y),buttons:1}));
         const link=osc && at(osc.range,col,row) ? osc : links(row).find(l=>at(l.range,col,row));
-        return link ? {uri:link.text,line:terminal.buffer.active.getLine(row-1)?.translateToString(false),row} : null;
+        // A spinner elsewhere can invalidate the frame while a link is held.
+        // Keep the actual target so touchend can compare it with the painted hit.
+        if(!link) return painted ? null : {uri:null,pending:true};
+        return {uri:link.text,line:terminal.buffer.active.getLine(row-1)?.translateToString(false),row,pending:!painted};
       }
     };
   }
-  root.TerminalLinks={candidates,linksForRow,install};
+  root.TerminalLinks={candidates,linksForRow,install,gridPoint};
   if(typeof module!=='undefined') module.exports=root.TerminalLinks;
 })(globalThis);

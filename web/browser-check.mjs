@@ -314,6 +314,16 @@ try {
   await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   await touch('touchstart',point.x,point.y);await touch('touchend',point.x,point.y);
   assert.equal(await page.evaluate(()=>events.filter(e=>e[0]==='openLink').at(-1)[2]),'docs/中文.md:12');
+  // An unrelated status repaint can begin between touchstart and touchend.
+  const beforeRepaint=await page.evaluate(()=>events.filter(e=>e[0]==='openLink').length);
+  await touch('touchstart',point.x,point.y);
+  await page.evaluate(([x,y])=>{
+    fileLinks.invalidate();
+    const t=new Touch({identifier:1,target:screen,clientX:x,clientY:y});
+    screen.dispatchEvent(new TouchEvent('touchend',{bubbles:true,cancelable:true,touches:[],changedTouches:[t]}));
+  },[point.x,point.y]);
+  assert.equal(await page.evaluate(()=>events.filter(e=>e[0]==='openLink').length),beforeRepaint+1);
+  await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   const opened=await page.evaluate(()=>events.filter(e=>e[0]==='openLink').length);
   await touch('touchstart',point.x,point.y);
   await feed('\x1b[Hother.md','link-redrawn');
@@ -368,7 +378,22 @@ try {
     if (to===20) await assertLinkTap(' '.repeat(103)+'right.md','right.md',1,107);
   }
   assert.equal(await page.evaluate(()=>screen.getBoundingClientRect().left),0);
+  await page.evaluate(()=>{setViewOnly(true);setFixedGeometry(120,40,true);});
+  assert.equal(await page.evaluate(()=>screen.getBoundingClientRect().right<=window.innerWidth+1),true);
+  await assertLinkTap(' '.repeat(99)+'docs/image.png','docs/image.png',1,105);
+  await assertLinkTap(' '.repeat(100)+'\x1b]8;;file:///tmp/icon.svg\x1b\\icon\x1b]8;;\x1b\\','file:///tmp/icon.svg',1,102);
+  await page.setViewportSize({width:320,height:480});
+  await page.waitForFunction(()=>screen.getBoundingClientRect().right<=321);
+  await assertLinkTap(' '.repeat(98)+'docs/说明.md','docs/说明.md',1,102);
+  await page.evaluate(()=>setViewOnly(false));
+  const scaledMouse=await page.evaluate(()=>{
+    const rect=screen.getBoundingClientRect();
+    return [rect.width*99.5/terminal.cols,rect.height*4.5/terminal.rows];
+  });
+  await touch('touchstart',...scaledMouse);await touch('touchend',...scaledMouse);
+  assert.equal(await page.evaluate(()=>events.filter(e=>e[0]==='input').at(-1)[2]),'\x1b[<0;100;5m');
   await page.evaluate(()=>setFixedGeometry(0,0));
+  await page.waitForFunction(()=>terminal.cols===fit.proposeDimensions().cols && gridScale===1);
   assert.deepEqual(errors, []);
   console.log('PASS: bundled xterm page, native bridge callbacks, UTF-8, paste preview protocol, stale/offline tokens, bracketed paste, resize, touch wheel/click and binary mouse protocols');
 } finally {

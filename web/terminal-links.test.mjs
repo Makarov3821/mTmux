@@ -11,6 +11,12 @@ test('terminal links distinguish quoted paths, line suffixes and Markdown URL wr
   assert.deepEqual(links.map(x=>x.text),['docs/中文 a.md:12:3','https://example.com/a(b)','/tmp/image.png']);
   for(const item of links) assert.equal(source.slice(item.start,item.end),item.text);
 });
+test('file URI wrappers and sentence punctuation stay out of the preview path',()=>{
+  const text='[图](file:///tmp/图(1).png) 见 file:///tmp/icon.svg。';
+  const paths=candidates(text);
+  assert.deepEqual(paths.map(x=>x.text),['file:///tmp/图(1).png','file:///tmp/icon.svg']);
+  for(const item of paths) assert.equal(text.slice(item.start,item.end),item.text);
+});
 test('only recognizable files and URLs become candidates',()=>{
   assert.deepEqual(candidates('a.js javascript:alert(1) 普通彩色标题'),[]);
   assert.deepEqual(candidates('README.md ../doc/a.html file:///home/u/a.webp').map(x=>x.text),['README.md','../doc/a.html','file:///home/u/a.webp']);

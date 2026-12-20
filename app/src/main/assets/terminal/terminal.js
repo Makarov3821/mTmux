@@ -24,12 +24,14 @@ let scrollSensitivity = 1;
 let scrollFrame = 0;
 let fixedCols = 0;
 let fixedRows = 0;
+let fitFixedWidth = false;
+let gridScale = 1;
 let panX = 0;
 let panY = 0;
 let viewOnly = false;
 window.setViewOnly = (value) => {
+  if (viewOnly !== !!value) cancelGesture();
   viewOnly = !!value;
-  cancelGesture();
 };
 let suppressAutoReplies = false;
 function cancelGesture() {
@@ -71,6 +73,7 @@ function positionComposition() {
   composing.style.lineHeight = `${cellHeight}px`;
   composing.style.background = terminal.options.theme.background;
   composing.style.color = terminal.options.theme.foreground;
+  if (fitFixedWidth) updateVisibleArea();
 }
 terminal.onCursorMove(positionComposition);
 terminal.onResize(positionComposition);
@@ -130,10 +133,13 @@ window.receiveSnapshot = (base64, id, token = connectionToken) => {
     });
   }));
 };
-window.setFixedGeometry = (cols, rows) => {
+window.setFixedGeometry = (cols, rows, fitWidth = false) => {
   const c = Math.max(0, Math.floor(Number(cols) || 0));
   const r = Math.max(0, Math.floor(Number(rows) || 0));
-  if (fixedCols === c && fixedRows === r) return;
+  const scaleToWidth = c > 0 && r > 0 && fitWidth;
+  if (fixedCols === c && fixedRows === r && fitFixedWidth === scaleToWidth) return;
+  cancelGesture();
+  fitFixedWidth = scaleToWidth;
   fixedCols = c;
   fixedRows = r;
   panX = panY = 0;
@@ -203,7 +209,7 @@ let visibleHeight = window.innerHeight;
 let revealBottom = false;
 let inputFocused = false;
 function maxPanX() {
-  if (fixedCols <= 0 || fixedRows <= 0) return 0;
+  if (fitFixedWidth || fixedCols <= 0 || fixedRows <= 0) return 0;
   const s = terminal.element.querySelector(".xterm-screen");
   if (!s) return 0;
   return Math.max(0, s.scrollWidth - window.innerWidth);
@@ -212,11 +218,14 @@ function updateVisibleArea() {
   const offsetY = revealBottom ? Math.max(0, window.innerHeight - visibleHeight) : 0;
   panX = Math.max(0, Math.min(maxPanX(), panX));
   const grid = terminal.element.querySelector(".xterm-screen");
-  const maxY = fixedRows ? Math.max(0, grid.clientHeight - visibleHeight) : 0;
+  gridScale = fitFixedWidth ? Math.min(1, window.innerWidth / Math.max(1, grid.offsetWidth)) : 1;
+  const maxY = fixedRows ? Math.max(0, grid.clientHeight * gridScale - visibleHeight) : 0;
   panY = revealBottom ? maxY : Math.max(0, Math.min(maxY, panY));
   const shift = `translate(${-panX}px, ${fixedRows ? -panY : 0}px)`;
-  grid.style.transform = shift;
-  composing.style.transform = shift;
+  grid.style.transformOrigin = "top left";
+  grid.style.transform = shift + (gridScale === 1 ? "" : ` scale(${gridScale})`);
+  composing.style.transformOrigin = "top left";
+  composing.style.transform = gridScale === 1 ? shift : `translate(${composing.offsetLeft * (gridScale - 1)}px, ${composing.offsetTop * (gridScale - 1) - panY}px) scale(${gridScale})`;
   document.getElementById("terminal").style.transform = fixedRows ? "" : `translateY(${-offsetY}px)`;
 }
 window.setVisibleHeight = (height) => {
@@ -238,7 +247,7 @@ window.revealInputCursor = () => {
   const buffer = terminal.buffer.active;
   if (buffer.viewportY < buffer.baseY) return;
   const screen2 = terminal.element.querySelector(".xterm-screen");
-  if (screen2 && (buffer.cursorY + 1) * screen2.clientHeight / terminal.rows > visibleHeight) {
+  if (screen2 && (buffer.cursorY + 1) * screen2.clientHeight * gridScale / terminal.rows > visibleHeight) {
     revealBottom = true;
     updateVisibleArea();
   }
@@ -320,8 +329,7 @@ function mouse(type, x, y, button = 0) {
   screen.dispatchEvent(new MouseEvent(type, {
     bubbles: true,
     cancelable: true,
-    clientX: x,
-    clientY: y,
+    ...TerminalLinks.gridPoint(screen, x, y),
     button,
     buttons: type === "mousedown" ? button === 2 ? 2 : 1 : 0
   }));
@@ -349,8 +357,7 @@ function drainScroll() {
       screen.dispatchEvent(new WheelEvent("wheel", {
         bubbles: true,
         cancelable: true,
-        clientX: g.x,
-        clientY: g.y,
+        ...TerminalLinks.gridPoint(screen, g.x, g.y),
         deltaY: direction,
         deltaMode: 1
       }));
@@ -392,7 +399,7 @@ container.addEventListener("touchmove", (event) => {
     if (Math.hypot(current.clientX - gesture.x, current.clientY - gesture.y) > 8) {
       gesture.moved = true;
       if (!gesture.axis) {
-        gesture.axis = fixedCols > 0 && Math.abs(current.clientX - gesture.x) > Math.abs(current.clientY - gesture.y) * 1.2 ? "x" : "y";
+        gesture.axis = maxPanX() > 0 && Math.abs(current.clientX - gesture.x) > Math.abs(current.clientY - gesture.y) * 1.2 ? "x" : "y";
       }
     }
     if (gesture.moved && gesture.axis === "x") {
@@ -432,7 +439,7 @@ container.addEventListener("touchend", (event) => {
   var _a2, _b;
   if (gesture && !gesture.moved && gesture.token === connectionToken && connected && performance.now() - gesture.started < 550 && gesture.link) {
     const target = fileLinks.hit(gesture.x, gesture.y);
-    if ((target == null ? void 0 : target.uri) && target.uri === gesture.link.uri && target.line === gesture.link.line && target.row === gesture.link.row) {
+    if ((target == null ? void 0 : target.uri) && !(target.pending && gesture.link.pending) && target.uri === gesture.link.uri && target.line === gesture.link.line && target.row === gesture.link.row) {
       (_a2 = NativeTerminal.openLink) == null ? void 0 : _a2.call(NativeTerminal, connectionToken, target.uri);
       cancelGesture();
       event.preventDefault();

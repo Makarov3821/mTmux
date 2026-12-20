@@ -16,7 +16,7 @@
       const quoted = !!(match[1] || match[2]);
       const wrapper = quoted ? 0 : leadingWrapper(value);
       value = value.slice(wrapper);
-      if (!quoted && /^https?:/i.test(value)) {
+      if (!quoted && /^(?:https?|file):/i.test(value)) {
         value = value.replace(/[.,;!，。；！]+$/u, "");
         while (value.endsWith(")") && (value.match(/\)/g) || []).length > (value.match(/\(/g) || []).length) value = value.slice(0, -1);
       }
@@ -78,6 +78,12 @@
       return range.start.y <= y && range.end.y >= y ? [{ text: item.text, range }] : [];
     });
   }
+  function gridPoint(screen, x, y) {
+    const box = screen.getBoundingClientRect();
+    const scale = box.width / screen.offsetWidth;
+    if (!scale || Math.abs(scale - 1) < 1e-3) return { clientX: x, clientY: y };
+    return { clientX: box.left + (x - box.left) / scale, clientY: box.top + (y - box.top) / scale };
+  }
   function install(terminal, screen, onOpen) {
     let osc = null;
     let painted = true;
@@ -110,7 +116,6 @@
       },
       hit(x, y) {
         var _a;
-        if (!painted) return { uri: null, pending: true };
         const box = screen.getBoundingClientRect();
         if (x < box.left || x >= box.right || y < box.top || y >= box.bottom) return null;
         const col = Math.floor((x - box.left) / (box.width / terminal.cols)) + 1;
@@ -118,13 +123,14 @@
         osc = null;
         screen.dispatchEvent(new MouseEvent("mouseleave", { bubbles: false }));
         const otherX = col === 1 ? x + box.width / terminal.cols : x - box.width / terminal.cols;
-        screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: otherX, clientY: y, buttons: 1 }));
-        screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: x, clientY: y, buttons: 1 }));
+        screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, ...gridPoint(screen, otherX, y), buttons: 1 }));
+        screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, ...gridPoint(screen, x, y), buttons: 1 }));
         const link = osc && at(osc.range, col, row) ? osc : links(row).find((l) => at(l.range, col, row));
-        return link ? { uri: link.text, line: (_a = terminal.buffer.active.getLine(row - 1)) == null ? void 0 : _a.translateToString(false), row } : null;
+        if (!link) return painted ? null : { uri: null, pending: true };
+        return { uri: link.text, line: (_a = terminal.buffer.active.getLine(row - 1)) == null ? void 0 : _a.translateToString(false), row, pending: !painted };
       }
     };
   }
-  root.TerminalLinks = { candidates, linksForRow, install };
+  root.TerminalLinks = { candidates, linksForRow, install, gridPoint };
   if (typeof module !== "undefined") module.exports = root.TerminalLinks;
 })(globalThis);
