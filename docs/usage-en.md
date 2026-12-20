@@ -58,6 +58,10 @@ For a first-time tmux setup that meets the initialization conditions, Doctor off
 
 ## Terminal input and scrolling
 
+Opening a writable Orca terminal enables input and requests a remote grid that fits the phone. Anyone viewing the same terminal on a computer may see the layout change. On normal exit the app requests the desktop size again.
+
+In **Tools → Terminal control**, **Phone fit** adjusts the remote grid, **Input** keeps the desktop grid and allows horizontal panning, and **View** scales the grid to the screen width. Tap **View** in the top bar to open the controls. Reconnecting to the same session or returning from the background keeps your selection. If the server accepts input but declines the initial resize, the app keeps input available and scales the display locally.
+
 Tap the terminal or the keyboard button at the top to type directly. Chinese text is sent after IME composition is confirmed. The current remote program handles Enter.
 
 - Tap Ctrl, Shift, or Alt before entering a character. Multiple modifiers can be combined and are released after the next keystroke.
@@ -80,6 +84,8 @@ Release to transcribe, or slide upward to cancel. Each recording can last up to 
 Turn off **Settings → Voice input → Send directly after editing** to restore **Insert into terminal**; press Enter manually after insertion. The switch is on by default and appears only in the voice build. Reopening an existing speech draft keeps this behavior. New manual text drafts retain their original insertion behavior.
 
 ## Document and image previews
+
+For relative links in Orca terminals, the app first asks Orca to resolve the path from the current terminal directory. It reads the file over SFTP on the SSH host. If the path is uncertain, check or edit it in the preview.
 
 Tap a Markdown, HTML, or image path in the terminal to open a preview, such as `docs/readme.md`, `/home/me/project/report.html`, or `images/result.svg`. External web links open in the system browser.
 

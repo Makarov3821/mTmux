@@ -43,7 +43,7 @@
 | --- | --- | --- | --- | --- |
 | `terminal.subscribe` | `ok` | `ok` | 是 / 是 / 是 | 声明 `terminalBinaryStream: 1` 与 `outputAck: 1`；接收 `0x74` 二进制帧（`SnapshotStart/Chunk/End`、`Output`、`OutputSpan`、`Resized`、`Metadata`） |
 | `terminal.ackOutput` | `ok` | `ok` | 是 / 是 / 是 | 按 `streamToken` 与已解析 UTF-16 code units 累计确认 |
-| `terminal.setDisplayMode` | `ok` | `ok` | 是 / 是 / 是 | 独立无头端默认 `desktop`；仅用户主动切换时设 `auto`，离开恢复 `desktop` |
+| `terminal.setDisplayMode` | `ok` | `ok` | 是 / 是 / 是 | 独立无头端默认 `desktop`。RC2 后可写终端打开时请求 `auto`，正常离开时恢复 `desktop`。仅查看时不请求适配 |
 | `terminal.updateViewport` | `ok` | `ok` | 是 / 是 / 是 | 桌面模式下可能返回 `updated=true, applied=false`；开启 `auto` 后 `applied=true` 并真实调整远端 `stty size` |
 | `terminal.openInputSession` | `ok` | `ok` | 是 / 是 / 是 | 返回 `inputSessionId`，绑定 `client.id = deviceId` |
 | `terminal.send` | `ok` | `ok` | 是 / 是 / 是 | 携带 `inputSequence { sessionId, seq }`：首次返回 `accepted=true, writeSettlement.outcome=accepted, bytesWritten>0`；重复同 `seq` 返回 `accepted=true, bytesWritten=0`，命令仅执行一次 |
