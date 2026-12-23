@@ -21,6 +21,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.text.style.TextOverflow
@@ -37,6 +38,25 @@ import dev.mtmux.orca.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+
+@Composable
+internal fun BackendSectionHeader(backend: BackendKind) {
+    val dark = isDarkScheme()
+    val (label, accent) = when (backend) {
+        BackendKind.TMUX -> R.string.tmux_backend_label to Color(if (dark) 0xFF62DDC3 else 0xFF057362)
+        BackendKind.ORCA -> R.string.orca_backend_label to Color(if (dark) 0xFFB6A7FF else 0xFF6546B8)
+    }
+    HorizontalDivider(color = MaterialTheme.colorScheme.onSurface.copy(alpha = .06f))
+    Row(
+        Modifier.fillMaxWidth().background(accent.copy(alpha = if (dark) .10f else .07f))
+            .semantics(mergeDescendants = true) { heading() }.padding(horizontal = 16.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Box(Modifier.size(width = 3.dp, height = 14.dp).background(accent, CircleShape))
+        Text(stringResource(label), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface)
+    }
+}
 
 private data class HomeRow(val snapshot: ServerSnapshot? = null, val refreshing: Boolean = false,
                            val progress: UiText = uiText(R.string.home_refreshing), val error: UiText? = null, val challenge: HostKeyChallenge? = null)
@@ -828,10 +848,7 @@ private class HomeRefresh {
                                 action=DialogAction(stringResource(R.string.home_check_fingerprint),{trust=profile to state.challenge}))
                             if(!folded) {
                                 if (profile.enableTmux) {
-                                    if (dualBackend) {
-                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                        Text(stringResource(R.string.tmux_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
-                                    }
+                                    if (dualBackend) BackendSectionHeader(BackendKind.TMUX)
                                     val tasks = state.snapshot?.tasks.orEmpty().filter { search.isEmpty() || folderMatch || profile.matchesSearch(search) || it.matchesSearch(search) }
                                     if(tasks.isEmpty() && state.snapshot!=null && !state.refreshing && state.error==null) {
                                         HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
@@ -860,10 +877,7 @@ private class HomeRefresh {
                                     }
                                 }
                                 if (profile.enableOrca) {
-                                    if (dualBackend) {
-                                        HorizontalDivider(color=MaterialTheme.colorScheme.onSurface.copy(alpha=.06f))
-                                        Text(stringResource(R.string.orca_backend_label), Modifier.padding(horizontal=16.dp, vertical=6.dp), style=MaterialTheme.typography.labelSmall, color=MaterialTheme.colorScheme.primary)
-                                    }
+                                    if (dualBackend) BackendSectionHeader(BackendKind.ORCA)
                                     if (orcaState.identityConflict) {
                                         NoticeStrip(stringResource(R.string.orca_identity_conflict), Tone.DANGER, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
                                     }

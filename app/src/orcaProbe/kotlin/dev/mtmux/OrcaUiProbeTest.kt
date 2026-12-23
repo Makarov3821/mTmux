@@ -3,6 +3,7 @@ package dev.mtmux
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.Lifecycle
+import android.content.pm.ActivityInfo
 import android.view.KeyEvent
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -42,9 +43,41 @@ class OrcaUiProbeTest {
         return result
     }
 
+    private fun rotateLiveTerminal() {
+        val activity = compose.activity
+        val previous = activity.requestedOrientation
+        val view = terminal()
+        // Only the remote snapshot / resized event updates these dimensions.
+        fun remoteSize(name: String) = (MainActivity::class.java.getDeclaredField(name + "\$delegate")
+            .apply { isAccessible = true }.get(activity) as androidx.compose.runtime.IntState).intValue
+        try {
+            for (landscape in listOf(true, false)) {
+                compose.runOnUiThread {
+                    activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                compose.waitUntil(15_000) {
+                    val cols = remoteSize("orcaRemoteCols")
+                    val rows = remoteSize("orcaRemoteRows")
+                    evaluate("""
+                        (innerWidth > innerHeight) === $landscape && !viewOnly &&
+                        terminal.cols === fit.proposeDimensions().cols && terminal.cols === $cols &&
+                        terminal.rows === fit.proposeDimensions().rows && terminal.rows === $rows &&
+                        terminal.buffer.active.viewportY === terminal.buffer.active.baseY &&
+                        getComputedStyle(screen).visibility === 'visible' && screen.textContent.length > 0
+                    """.trimIndent()) == "true"
+                }
+                assertSame(view, terminal())
+            }
+        } finally {
+            compose.runOnUiThread { activity.requestedOrientation = previous }
+        }
+    }
+
     private fun tapPreview(name: String, tag: String, prefix: String = "FILES ") {
         val script = """
             (() => {
+                if (getComputedStyle(screen).visibility !== 'visible') return null;
                 const b = terminal.buffer.active, bounds = screen.getBoundingClientRect();
                 for (let row = terminal.rows - 1; row >= 0; row--) {
                     const text = b.getLine(row + b.viewportY)?.translateToString(true);
@@ -452,6 +485,8 @@ class OrcaUiProbeTest {
                     if (InstrumentationRegistry.getArguments().getString("orcaRecovery") == "true") {
                         check(android.os.Build.VERSION.SDK_INT >= 29)
                         val beforeDrop = checkNotNull(recent()).usedAt
+                        rotateLiveTerminal()
+                        assertEquals(beforeDrop, recent()?.usedAt)
                         compose.runOnUiThread {
                             val field = MainActivity::class.java.getDeclaredField("client").apply { isAccessible = true }
                             (field.get(compose.activity) as dev.mtmux.core.SshClient).cancel()

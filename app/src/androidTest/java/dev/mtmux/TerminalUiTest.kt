@@ -1,6 +1,7 @@
 package dev.mtmux
 
 import android.view.View
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
@@ -888,6 +889,47 @@ class TerminalUiTest {
             assertEquals("IME must not resize PTY/grid","0",evaluate(view,"window.resizeCount"))
         }
         saveScreenshot("terminal-keyboard-hidden")
+    }
+
+    @Test fun attachAndRotationSettleOnLiveOutputWithoutMouseInput() {
+        showTerminalForFixture()
+        val view = terminal()
+        compose.waitUntil(30000) { evaluate(view, "typeof window.receive") == "\"function\"" }
+        val activity = compose.activity
+        val original = activity.requestedOrientation
+        val token = "rotate-test"
+        val visible = "getComputedStyle(screen).visibility === 'visible'"
+        val latest = "terminal.buffer.active.viewportY === terminal.buffer.active.baseY"
+        val fitted = "terminal.cols === fit.proposeDimensions().cols && terminal.rows === fit.proposeDimensions().rows"
+        compose.runOnUiThread { view.connection(token) }
+        evaluate(view, "window.sent=0;terminal.onData(()=>window.sent++);true")
+        repeat(6) { part ->
+            view.render(("\u001b[?1000h\u001b[?1006h" + "part-$part\r\n".repeat(80)).toByteArray(), token)
+        }
+        compose.waitUntil(10000) { evaluate(view, "$visible && $latest && screen.textContent.includes('part-5')") == "true" }
+        try {
+            for (landscape in listOf(true, false)) {
+                compose.runOnUiThread {
+                    activity.requestedOrientation = if (landscape) ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                        else ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+                compose.waitUntil(15000) {
+                    evaluate(view, "(innerWidth > innerHeight) === $landscape && $fitted") == "true"
+                }
+                assertSame(view, terminal())
+                val parsed = CountDownLatch(1)
+                view.renderAsync("snapshot\r\n".repeat(500).toByteArray(), token, snapshot = true) { parsed.countDown() }
+                assertTrue(parsed.await(10, TimeUnit.SECONDS))
+                view.render("live-$landscape".toByteArray(), token)
+                compose.waitUntil(10000) {
+                    evaluate(view, "$visible && $latest && $fitted && screen.textContent.includes('live-$landscape')") == "true"
+                }
+                assertEquals("0", evaluate(view, "window.sent"))
+                assertEquals("1", evaluate(view, "document.querySelectorAll('.xterm-rows').length"))
+            }
+        } finally {
+            compose.runOnUiThread { activity.requestedOrientation = original }
+        }
     }
 
     @Test fun shellHistoryRespondsToTouchWithoutSendingInput() {

@@ -89,50 +89,104 @@ terminal.onBinary((data) => {
   if (suppressAutoReplies || viewOnly) return;
   if (connected) NativeTerminal.binaryInput(connectionToken, btoa(data));
 });
+const screen = terminal.element.querySelector(".xterm-screen");
+let firstPaint = false;
+let repaintUntil = 0;
+let heldRows = null;
+let revealTimer = 0;
+let revealLimit = 0;
+function revealGrid() {
+  clearTimeout(revealLimit);
+  clearTimeout(revealTimer);
+  revealLimit = 0;
+  heldRows == null ? void 0 : heldRows.remove();
+  heldRows = null;
+  screen.style.visibility = "";
+}
+function beginRepaint() {
+  var _a2;
+  clearTimeout(revealTimer);
+  if (revealLimit) return;
+  cancelGesture();
+  if (!firstPaint) {
+    heldRows = (_a2 = screen.querySelector(".xterm-rows")) == null ? void 0 : _a2.cloneNode(true);
+    if (heldRows) {
+      heldRows.setAttribute("aria-hidden", "true");
+      Object.assign(heldRows.style, {
+        position: "absolute",
+        left: "0",
+        top: "0",
+        pointerEvents: "none",
+        transformOrigin: "top left",
+        transform: screen.style.transform
+      });
+      screen.after(heldRows);
+    }
+  }
+  screen.style.visibility = "hidden";
+  revealLimit = setTimeout(revealGrid, 550);
+}
 terminal.onResize(({ cols, rows }) => {
-  if (!fixedCols) NativeTerminal.resize(cols, rows);
+  if (fixedCols) return;
+  if (connected) repaintUntil = performance.now() + 900;
+  NativeTerminal.resize(cols, rows);
 });
 function reportLocalSize() {
   const size = fit.proposeDimensions();
   if (size) NativeTerminal.resize(size.cols, size.rows);
 }
-new ResizeObserver(() => {
-  if (fixedCols > 0 && fixedRows > 0) {
+let layoutTimer;
+new ResizeObserver(([entry]) => {
+  clearTimeout(layoutTimer);
+  if (!entry.contentRect.width || !entry.contentRect.height) return;
+  if (fixedCols) {
     updateVisibleArea();
     reportLocalSize();
-  } else fit.fit();
+    return;
+  }
+  if (!connected) {
+    fit.fit();
+    return;
+  }
+  cancelGesture();
+  layoutTimer = setTimeout(() => {
+    if (fixedCols) return;
+    const size = fit.proposeDimensions();
+    if (!size || size.cols === terminal.cols && size.rows === terminal.rows) return;
+    if (connected && !firstPaint && !revealLimit) {
+      beginRepaint();
+      revealTimer = setTimeout(revealGrid, 180);
+    }
+    fit.fit();
+  }, 85);
 }).observe(document.getElementById("terminal"));
-window.receive = (base64, id, token = connectionToken) => {
+function enqueueOutput(base64, id, token, snapshot) {
   writes = writes.then(() => new Promise((resolve) => {
     if (token !== connectionToken) {
       NativeTerminal.ack(id);
       resolve();
       return;
     }
-    fileLinks.invalidate();
-    terminal.write(TerminalProtocol.decode(base64), () => {
-      NativeTerminal.ack(id);
-      resolve();
-    });
-  }));
-};
-window.receiveSnapshot = (base64, id, token = connectionToken) => {
-  writes = writes.then(() => new Promise((resolve) => {
-    if (token !== connectionToken) {
-      NativeTerminal.ack(id);
-      resolve();
-      return;
+    if (connected && (firstPaint || snapshot || revealLimit || performance.now() < repaintUntil)) {
+      beginRepaint();
+      firstPaint = false;
+      repaintUntil = 0;
     }
     fileLinks.invalidate();
-    suppressAutoReplies = true;
-    terminal.reset();
+    if (snapshot) {
+      suppressAutoReplies = true;
+      terminal.reset();
+    }
     terminal.write(TerminalProtocol.decode(base64), () => {
       suppressAutoReplies = false;
+      if (token === connectionToken && revealLimit) revealTimer = setTimeout(revealGrid, 75);
       NativeTerminal.ack(id);
       resolve();
     });
   }));
-};
+}
+window.receive = (base64, id, token = connectionToken) => enqueueOutput(base64, id, token, false);
+window.receiveSnapshot = (base64, id, token = connectionToken) => enqueueOutput(base64, id, token, true);
 window.setFixedGeometry = (cols, rows, fitWidth = false) => {
   const c = Math.max(0, Math.floor(Number(cols) || 0));
   const r = Math.max(0, Math.floor(Number(rows) || 0));
@@ -157,7 +211,10 @@ window.setConnection = (token, tablesAvailable = false) => {
   viewOnly = false;
   wideTablesAvailable = tablesAvailable;
   window.showComposition("");
+  revealGrid();
+  repaintUntil = 0;
   connected = token !== "";
+  firstPaint = connected;
   inputFocused = false;
   revealBottom = false;
   updateVisibleArea();
@@ -256,7 +313,6 @@ window.resetTerminal = () => {
   writes = writes.then(() => terminal.reset());
 };
 const container = document.getElementById("terminal");
-const screen = terminal.element.querySelector(".xterm-screen");
 function hitWideTable(x, y) {
   if (!connected || !wideTablesAvailable || terminal.cols > 300) return null;
   const bounds = screen.getBoundingClientRect();
@@ -372,7 +428,10 @@ function drainScroll() {
 }
 container.addEventListener("touchstart", (event) => {
   cancelGesture();
+  const previousFrame = !!heldRows;
+  if (revealLimit) revealGrid();
   gesture = event.touches.length === 1 ? {
+    previousFrame,
     x: event.touches[0].clientX,
     y: event.touches[0].clientY,
     lastX: event.touches[0].clientX,
@@ -437,6 +496,7 @@ container.addEventListener("touchmove", (event) => {
 }, { capture: true, passive: false });
 container.addEventListener("touchend", (event) => {
   var _a2, _b;
+  if ((gesture == null ? void 0 : gesture.previousFrame) && !gesture.moved) cancelGesture();
   if (gesture && !gesture.moved && gesture.token === connectionToken && connected && performance.now() - gesture.started < 550 && gesture.link) {
     const target = fileLinks.hit(gesture.x, gesture.y);
     if ((target == null ? void 0 : target.uri) && !(target.pending && gesture.link.pending) && target.uri === gesture.link.uri && target.line === gesture.link.line && target.row === gesture.link.row) {

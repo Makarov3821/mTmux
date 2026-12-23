@@ -59,7 +59,9 @@ class OrcaHomeListTest {
                             Surface(Modifier.width(if (projects) 300.dp else 368.dp).testTag("example"),
                                 shape = RoundedCornerShape(18.dp)) {
                                 Column {
-                                    Text("Orca", Modifier.padding(14.dp), style = MaterialTheme.typography.titleMedium)
+                                    BackendSectionHeader(BackendKind.TMUX)
+                                    Text("work   main", Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
+                                    BackendSectionHeader(BackendKind.ORCA)
                                     OrcaHomeList(lines, projects, true, true, true) { opened = it }
                                 }
                             }
@@ -68,6 +70,10 @@ class OrcaHomeListTest {
                 }
             }
         }
+        val tmuxHeader = compose.onNodeWithText("tmux").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val orcaHeader = compose.onNodeWithText("Orca").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertEquals(tmuxHeader.left, orcaHeader.left)
+        assertEquals((tmuxHeader.bottom - tmuxHeader.top).value, (orcaHeader.bottom - orcaHeader.top).value, .5f)
         val chat = compose.onNodeWithTag("orca-demo-chat0001")
         val shell = compose.onNodeWithTag("orca-demo-shell002")
         compose.onAllNodesWithText("mTmux", useUnmergedTree = true).assertCountEquals(3)

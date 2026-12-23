@@ -30,9 +30,82 @@ try {
   async function feed(text, id) {
     await page.evaluate(([data, id]) => receive(data, id), [Buffer.from(text).toString('base64'), id]);
     await page.waitForFunction(id => events.some(e => e[0] === 'ack' && e[1] === id), id);
+    await page.waitForFunction(() => getComputedStyle(screen).visibility === 'visible');
     // Touch assertions target a painted frame, not only the parser acknowledgement.
     await page.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
   }
+  // Simulate an attach delivered in pieces, each separated by an actual paint.
+  await page.evaluate(async () => {
+    setConnection('attach', true);
+    for (let i = 0; i < 6; i++) {
+      receive(btoa(('chunk-' + i + '\r\n').repeat(100)), 'part-' + i);
+      await writes;
+      await new Promise(requestAnimationFrame);
+      if (getComputedStyle(screen).visibility === 'visible') throw Error('partial attach displayed');
+    }
+  });
+  await page.waitForFunction(() => getComputedStyle(screen).visibility === 'visible');
+  assert.deepEqual(await page.evaluate(() => [events.filter(e=>e[0]==='ack').length,
+    terminal.buffer.active.viewportY === terminal.buffer.active.baseY,
+    screen.textContent.includes('chunk-5'), terminalSnapshot().text.includes('chunk-0')]), [6,true,true,true]);
+  const resizeCount = await page.evaluate(() => events.filter(e=>e[0]==='resize').length);
+  for (const [width,height] of [[520,420],[710,410],[740,360]]) {
+    await page.setViewportSize({width,height});
+    await page.evaluate(() => new Promise(requestAnimationFrame));
+  }
+  await page.waitForFunction(() => terminal.cols===fit.proposeDimensions().cols && terminal.rows===fit.proposeDimensions().rows);
+  assert.equal(await page.evaluate(() => events.filter(e=>e[0]==='resize').length)-resizeCount,1);
+  await page.evaluate(async () => {
+    receiveSnapshot(btoa('snapshot\r\n'.repeat(1000)+'\x1b[6n'), 'rotation');
+    await writes;
+    await new Promise(requestAnimationFrame);
+    receive(btoa('live-tail'), 'tail');
+    await writes;
+  });
+  assert.deepEqual(await page.evaluate(() => [getComputedStyle(screen).visibility,
+    terminal.element.querySelector('.xterm-screen + .xterm-rows')?.textContent.includes('chunk-5')]),['hidden',true]);
+  await page.waitForFunction(() => getComputedStyle(screen).visibility === 'visible');
+  assert.deepEqual(await page.evaluate(() => [screen.textContent.includes('live-tail'),
+    terminal.element.querySelectorAll('.xterm-rows').length, events.some(e=>e[0]==='input'||e[0]==='binaryInput')]),[true,1,false]);
+  // Continuous output must become visible even if there is no quiet interval.
+  const shownWhileBusy = await page.evaluate(async () => {
+    setConnection('busy');
+    const start = performance.now();
+    do {
+      receive(btoa('progress\r\n'), 'busy');
+      await writes;
+      if (getComputedStyle(screen).visibility === 'visible') return true;
+      await new Promise(requestAnimationFrame);
+    } while (performance.now() - start < 1500);
+    return false;
+  });
+  assert.ok(shownWhileBusy, 'continuous output stayed hidden');
+  // A first gesture should not be lost. A tap on a previous frame, however,
+  // must never be applied to a different link at the same coordinates.
+  await page.evaluate(async () => {
+    setConnection('early-tap');
+    resetTerminal();
+    receive(btoa('first.md'), 'first-link');
+    await writes;
+    await new Promise(requestAnimationFrame);
+  });
+  await touch('touchstart',8,8); await touch('touchend',8,8);
+  assert.deepEqual(await page.evaluate(()=>events.filter(e=>e[0]==='openLink').at(-1)),['openLink','early-tap','first.md']);
+  await page.evaluate(async () => {
+    receiveSnapshot(btoa('other.md'), 'changed-link');
+    await writes;
+    await new Promise(requestAnimationFrame);
+  });
+  await touch('touchstart',8,8); await touch('touchend',8,8);
+  assert.equal(await page.evaluate(()=>events.filter(e=>e[0]==='openLink').length),1);
+  await page.evaluate(() => {
+    events.length = 0;
+    receiveSnapshot(btoa('previous'), 'old-frame');
+    return writes.then(() => { setConnection(''); resetTerminal(); });
+  });
+  assert.equal(await page.evaluate(() => terminal.element.querySelectorAll('.xterm-rows').length),1);
+  await page.setViewportSize({width:412,height:500});
+  await page.waitForFunction(() => terminal.cols===fit.proposeDimensions().cols);
   await feed('\x1b[32m中文 Agent\x1b[0m', 'a');
   assert.equal(await page.evaluate(() => terminal.buffer.active.getLine(0).translateToString(true)), '中文 Agent');
   await page.evaluate(() => { setConnection('session-a'); pasteDraft('你好', 'session-a'); });
@@ -357,6 +430,7 @@ try {
   const pathRest='/design/code-review.md';
   for(const row of [1,2]) await assertLinkTap(pathFirst+'\r\n  '+pathRest,pathFirst.trimStart()+pathRest,row,8);
   await page.setViewportSize({width:460,height:500});
+  await page.waitForFunction(() => terminal.cols===fit.proposeDimensions().cols);
   const report='2nd/tackle-1/batch/reports/index.html';
   await assertLinkTap('('+report+')',report,1,10);
   const reportOutput='batch)，可以查看处理报告 (2nd/tackle-1/\r\nbatch/reports/index.html)。';
@@ -370,6 +444,7 @@ try {
   });
   await page.waitForFunction(()=>events.some(e=>e[0]==='ack' && e[1]==='snap'));
   assert.equal(await page.evaluate(()=>events.some(e=>e[0]==='input' && e[1]==='fixed')),false);
+  await page.waitForFunction(() => getComputedStyle(screen).visibility === 'visible');
   for (const [x, to] of [[375,110],[375,20],[20,375],[20,375]]) {
     await touch('touchstart',x,120); await touch('touchmove',to,120); await touch('touchend',to,120);
     assert.deepEqual(await page.evaluate(()=>[terminal.cols,terminal.rows,
