@@ -102,6 +102,8 @@ fun errorText(error: Throwable): UiText = when (error) {
     is ConnectionFailure -> uiText(R.string.err_connection_failure, hopText(error.hop), uiText(error.reason.text()))
     is CodedError -> uiText(error.code.text())
     is AppError -> uiText(error.res)
+    is dev.mtmux.orca.OrcaIncompatibleVersionException -> uiText(R.string.orca_incompatible)
+    is dev.mtmux.orca.OrcaRuntimeChangedException -> uiText(R.string.orca_restarted)
     is IllegalStateException, is IllegalArgumentException -> uiText(R.string.err_verification_failed)
     else -> uiText(connectionFailureReason(error).text())
 }

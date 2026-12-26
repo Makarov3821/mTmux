@@ -245,7 +245,13 @@ internal class OrcaAlerts(
                         revoke()
                         return
                     }
-                    offline[id] = true
+                    if (e is OrcaRuntimeChangedException) {
+                        // The preference listener replaces this subscription after a successful rebind.
+                        withContext(Dispatchers.IO) {
+                            runCatching { auth.confirmRuntime(record, e.runtimeId, e.appVersion) }
+                        }
+                    }
+                    if (valid()) offline[id] = true
                 } finally {
                     connection.cancel()
                     feed = null

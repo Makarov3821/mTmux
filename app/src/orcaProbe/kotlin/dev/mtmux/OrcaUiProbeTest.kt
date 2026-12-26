@@ -253,9 +253,13 @@ class OrcaUiProbeTest {
         waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_stopped)))
         waitFor(hasTestTag("chat-send"))
         draft.performTextInput("P3_UI_$agent")
+        val auth = OrcaAuthStore(compose.activity)
+        val paired = checkNotNull(auth.record(id))
         compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+        auth.confirmRuntime(paired, "previous-process", "1.4.309")
         compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
         waitFor(hasTestTag("chat-send") and isEnabled())
+        assertEquals(paired, auth.record(id))
         draft.assertTextContains("P3_UI_$agent")
         compose.onNodeWithTag("chat-send").performClick()
         waitFor(hasTestTag("chat-state") and hasText(compose.activity.getString(R.string.chat_completed)))
@@ -409,6 +413,16 @@ class OrcaUiProbeTest {
             } else {
                 val row = "orca-$id-${arg("orcaTERMINAL")}"
                 waitFor(hasTestTag(row))
+                val recovery = InstrumentationRegistry.getArguments().getString("orcaRecovery") == "true"
+                if (recovery) {
+                    val refresh = hasTestTag("refresh-$id") and isEnabled()
+                    waitFor(refresh)
+                    auth.confirmRuntime(verified, "previous-process", "1.4.309")
+                    compose.onNode(refresh).performClick()
+                    compose.waitUntil(30_000) { auth.record(id) == verified }
+                    waitFor(refresh)
+                    waitFor(hasTestTag(row))
+                }
                 compose.onNodeWithTag(row).performClick()
                 fun recent() = store.recent().firstOrNull { it.isOrca && it.profileId == id }
                 if (InstrumentationRegistry.getArguments().getString("orcaExpectMissingWebView") == "true") {
@@ -480,9 +494,12 @@ class OrcaUiProbeTest {
                         waitForTerminalText(echo, 15_000)
                     }
                     compose.activityRule.scenario.moveToState(Lifecycle.State.CREATED)
+                    // Simulate persisted metadata from before an authenticated server restart.
+                    if (recovery) auth.confirmRuntime(verified, "previous-process", "1.4.309")
                     compose.activityRule.scenario.moveToState(Lifecycle.State.RESUMED)
                     verifyResume(first.usedAt)
-                    if (InstrumentationRegistry.getArguments().getString("orcaRecovery") == "true") {
+                    if (recovery) {
+                        assertEquals(verified, auth.record(id))
                         check(android.os.Build.VERSION.SDK_INT >= 29)
                         val beforeDrop = checkNotNull(recent()).usedAt
                         rotateLiveTerminal()

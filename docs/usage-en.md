@@ -56,6 +56,12 @@ When tmux is confirmed unavailable, creating a new tmux terminal is temporarily 
 
 For a first-time tmux setup that meets the initialization conditions, Doctor offers a configuration preview, a history limit, and a first-time setup confirmation before creating a minimal configuration. Servers with an existing configuration can use the report to make adjustments. See the [Doctor reference](testing/tmux-doctor.md) for creation conditions, backups, and undo behavior.
 
+## Reconnecting after an Orca upgrade
+
+mTmux supports Orca Server 1.x with a compatible mobile protocol. After a server upgrade or restart, refresh the host on the home screen to reconnect using the existing pairing. Available terminal and chat features depend on the server.
+
+If you changed the SSH route or Orca port, open Orca pairing from the host menu and verify the existing device key. Pair again if the device authorization was revoked.
+
 ## Terminal input and scrolling
 
 Opening a writable Orca terminal enables input and requests a remote grid that fits the phone. Anyone viewing the same terminal on a computer may see the layout change. On normal exit the app requests the desktop size again.

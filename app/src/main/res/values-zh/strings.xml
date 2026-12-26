@@ -538,11 +538,10 @@
     <string name="orca_route_changed">请使用已保存的密钥验证 SSH 和 Orca 目标。</string>
     <string name="orca_verify_route">验证已有设备密钥</string>
     <string name="orca_revoked">Orca 授权已被撤销</string>
-    <string name="orca_incompatible">Orca 协议版本不兼容</string>
+    <string name="orca_incompatible">Orca 服务版本或协议不兼容</string>
     <string name="orca_idle_stopped">Orca 服务已空闲停止</string>
     <string name="orca_unavailable">Orca 服务不可用</string>
     <string name="orca_syncing">正在读取 Orca…</string>
-    <string name="orca_unverified_version">未验证版本 %1$s</string>
     <string name="orca_identity_conflict">检测到跨主机克隆的 Orca 身份</string>
     <string name="orca_no_sessions">暂无 Orca 终端</string>
     <string name="status_connected_orca">已连接到 Orca 终端。</string>
@@ -704,7 +703,7 @@
     <string name="chat_agent">智能体</string>
     <string name="chat_workspace_changed">工作区不可用或已变更，请刷新 Orca 清单后重新选择。</string>
     <string name="chat_agents_error">未能读取服务器的智能体列表。</string>
-    <string name="chat_version">当前服务版本尚未通过对话创建验证。</string>
+    <string name="orca_restarted">Orca 服务已重启，请刷新列表后重新打开会话。</string>
     <string name="chat_connect_error">Orca 连接中断或超时，请重试。</string>
     <string name="chat_start_unconfirmed">未能确认创建结果，请先核对原会话。</string>
     <string name="chat_models_unavailable">模型列表暂不可用，仍可使用服务端默认模型。</string>

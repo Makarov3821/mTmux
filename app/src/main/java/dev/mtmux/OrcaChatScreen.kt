@@ -68,6 +68,7 @@ internal fun OrcaChatScreen(
 
     val history = controller.history
     val live = controller.chat
+    val activeTask = controller.activeTask
     val colors = MaterialTheme.colorScheme
     val list = rememberLazyListState()
     val operation = draft.operation
@@ -114,9 +115,9 @@ internal fun OrcaChatScreen(
                     maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             ChatManagement(controller, server, task, onDeleted)
-            if (live != null) ReviewButton(live) { live.review(task.linkOrigin()) }
+            if (live != null) ReviewButton(live) { live.review(activeTask.linkOrigin()) }
             if (onTerminal != null && live != null && !controller.writing) {
-                ChatLinkButton(task, controller.connectionToken, { live.linkedTerminal(task.linkOrigin()) }) {
+                ChatLinkButton(activeTask, controller.connectionToken, { live.linkedTerminal(activeTask.linkOrigin()) }) {
                     controller.leave()
                     onTerminal(it)
                 }

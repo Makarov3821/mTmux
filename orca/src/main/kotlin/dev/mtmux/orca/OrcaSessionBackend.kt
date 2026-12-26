@@ -1,7 +1,6 @@
 package dev.mtmux.orca
 
 import dev.mtmux.core.*
-import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -35,7 +34,7 @@ class OrcaSessionBackend(
     override val connectionState: StateFlow<BackendConnectionState> = _connectionState.asStateFlow()
 
     private val _inventory = MutableStateFlow<InventorySnapshot?>(null)
-    override fun observeInventory(): Flow<InventorySnapshot?> = _inventory.asStateFlow()
+    override fun observeInventory(): StateFlow<InventorySnapshot?> = _inventory.asStateFlow()
 
     @Volatile private var closed = false
 
@@ -56,16 +55,23 @@ class OrcaSessionBackend(
         var ok = false
         try {
             _connectionState.value = BackendConnectionState.AUTHENTICATING
-            val client = MobileClient(ssh, target.port, target.runtimeId)
-            val result = client.connected(target.device, OrcaChat.readCapabilities) { rpc ->
-                _connectionState.value = BackendConnectionState.SYNCING
-                OrcaInventory.fetch(
-                    rpc = rpc,
-                    profileId = profileId,
-                    serverPublicKey = target.device.server,
-                    runtimeId = target.runtimeId,
-                    now = clock()
-                )
+            fun inventory(runtime: String) = MobileClient(ssh, target.port, runtime)
+                .connected(target.device, OrcaChat.readCapabilities) { rpc ->
+                    _connectionState.value = BackendConnectionState.SYNCING
+                    OrcaInventory.fetch(
+                        rpc = rpc,
+                        profileId = profileId,
+                        serverPublicKey = target.device.server,
+                        runtimeId = runtime,
+                        now = clock()
+                    )
+                }
+            val result = try {
+                inventory(target.runtimeId)
+            } catch (changed: OrcaRuntimeChangedException) {
+                // Restart the read-only inventory once, on a new authenticated socket.
+                if (closed) return
+                inventory(changed.runtimeId)
             }
             if (closed) return
             val conflicts = registry.recordOrcaIdentity(profileId, result.serverIdentity, this) ?: return

@@ -77,9 +77,7 @@ class ServerProfiles(context: Context) {
         check(all().any { task.matches(it) }) { "profile changed; recent task not saved" }
         val tasks = listOf(task) + recent().filterNot {
             if (task.isOrca) {
-                it.backend == task.backend && it.profileId == task.profileId &&
-                    (!task.isChat || it.orcaGeneration == task.orcaGeneration && it.orcaWorkspaceId == task.orcaWorkspaceId && it.orcaAgent == task.orcaAgent) &&
-                    it.orcaRuntimeId == task.orcaRuntimeId && it.orcaHandle == task.orcaHandle
+                task.sameOrcaTarget(it)
             } else {
                 !it.isOrca && it.profileId == task.profileId && (it.identity == task.identity ||
                     it.hostKey != task.hostKey || (it.binding != null && task.binding != null &&

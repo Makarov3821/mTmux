@@ -118,7 +118,6 @@ data class InventorySnapshot(
     val serverPublicKey: String? = null,
     val serverVersion: String? = null,
     val protocolVersion: Int? = null,
-    val unverifiedVersion: Boolean = false,
     val items: List<InventoryItem> = emptyList(),
     val workspaces: List<WorkspaceRef> = emptyList(),
     val updatedAt: Long = System.currentTimeMillis(),

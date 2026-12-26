@@ -550,11 +550,10 @@
     <string name="orca_route_changed">Verify the SSH and Orca target with the saved key.</string>
     <string name="orca_verify_route">Verify saved device key</string>
     <string name="orca_revoked">Orca authorization revoked</string>
-    <string name="orca_incompatible">Orca protocol incompatible</string>
+    <string name="orca_incompatible">Incompatible Orca Server version or protocol</string>
     <string name="orca_idle_stopped">Orca server idle-stopped</string>
     <string name="orca_unavailable">Orca server unavailable</string>
     <string name="orca_syncing">Reading Orca…</string>
-    <string name="orca_unverified_version">Unverified version %1$s</string>
     <string name="orca_identity_conflict">Cloned Orca identity detected across hosts</string>
     <string name="orca_no_sessions">No Orca terminals</string>
     <string name="status_connected_orca">Connected to Orca terminal.</string>
@@ -716,7 +715,7 @@
     <string name="chat_agent">Agent</string>
     <string name="chat_workspace_changed">Workspace unavailable or changed. Refresh Orca and select it again.</string>
     <string name="chat_agents_error">Could not load the list of chat agents.</string>
-    <string name="chat_version">This server version does not support verified chat creation.</string>
+    <string name="orca_restarted">Orca Server restarted. Refresh the session list and reopen the session.</string>
     <string name="chat_connect_error">Orca connection interrupted or timed out. Please retry.</string>
     <string name="chat_start_unconfirmed">Could not confirm creation. Check the original session before starting another.</string>
     <string name="chat_models_unavailable">Model list unavailable. You can still use the server default.</string>

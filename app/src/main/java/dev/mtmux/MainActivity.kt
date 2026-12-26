@@ -525,7 +525,7 @@ class MainActivity : AppCompatActivity() {
                     if (!recent.matches(profile)) throw AppError(R.string.err_profile_changed)
                     val pinned = pins.getString(login.trustEndpoint, null)
                     if (recent.hostKey.isNotEmpty() && pinned != recent.hostKey) throw AppError(R.string.err_trust_changed)
-                    val record = orcaAuthStore.record(profile.id)
+                    var record = orcaAuthStore.record(profile.id)
                         ?: throw IllegalStateException("Orca not paired")
                     authGeneration = record.authGeneration
                     if (recent.orcaGeneration != 0L && recent.orcaGeneration != authGeneration) throw AppError(R.string.err_profile_changed)
@@ -533,7 +533,8 @@ class MainActivity : AppCompatActivity() {
                     if (record.verifiedRouteRevision != profileRepository.orcaTargetRevision(profile)) {
                         throw AppError(R.string.orca_route_changed)
                     }
-                    if (recent.orcaRuntimeId.isNotEmpty() && record.runtimeId != recent.orcaRuntimeId) {
+                    if (recent.orcaRuntimeId.isNotEmpty() && record.runtimeId != recent.orcaRuntimeId &&
+                        (recent.orcaIncarnationId.isBlank() || recent.orcaGeneration == 0L)) {
                         throw AppError(R.string.err_profile_changed)
                     }
                     val device = orcaAuthStore.loadDevice(profile.id, authGeneration)
@@ -557,7 +558,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (attempt != generation) { connection.close(); throw MtmuxException(ErrorCode.CANCELLED) }
 
-                    fun attach(ssh: SshClient): OrcaLiveTerminal = OrcaLiveTerminal.attachExisting(
+                    fun attachOnce(ssh: SshClient): OrcaLiveTerminal = OrcaLiveTerminal.attachExisting(
                         ssh = ssh,
                         port = record.port,
                         runtimeId = record.runtimeId,
@@ -569,6 +570,19 @@ class MainActivity : AppCompatActivity() {
                         initialMode = OrcaControlMode.VIEW_ONLY,
                         onEvent = controller::offer
                     )
+
+                    // status.get runs before subscription or input. Only retry a terminal
+                    // whose exact incarnation can be checked again on the new process.
+                    fun attach(ssh: SshClient): OrcaLiveTerminal = try {
+                        attachOnce(ssh)
+                    } catch (changed: OrcaRuntimeChangedException) {
+                        if (attempt != generation || recent.orcaIncarnationId.isBlank() || recent.orcaGeneration == 0L)
+                            throw changed
+                        record = orcaAuthStore.confirmRuntime(record, changed.runtimeId, changed.appVersion)
+                        controller.close()
+                        controller = OrcaTerminalController()
+                        attachOnce(ssh)
+                    }
 
                     val attached = try {
                         attach(connection)
@@ -596,7 +610,7 @@ class MainActivity : AppCompatActivity() {
                     closer.execute { runCatching { live.detach() }; runCatching { connection.close() } }
                     return@launch
                 }
-                if (orcaAuthStore.generation(profile.id) != authGeneration) {
+                if (orcaAuthStore.record(profile.id) != record) {
                     controller.close()
                     live.close()
                     throw AppError(R.string.err_profile_changed)

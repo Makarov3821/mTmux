@@ -12,6 +12,7 @@ class OrcaActivityFeed(
 ) {
     fun watch(invalidate: (String?) -> Unit) =
         client.connected(device, OrcaChat.readCapabilities + "agent-session.status-feed.v1") { rpc ->
+            rpc.call("status.get")
             rpc.followStatus { event ->
                 invalidate(if (event.text("type") == "status")
                     (event["session"] as? JsonObject)?.text("sessionId") else null)

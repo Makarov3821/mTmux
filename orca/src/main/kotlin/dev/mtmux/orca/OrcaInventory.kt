@@ -17,12 +17,17 @@ data class OrcaInventoryResult(
 object OrcaInventory {
     const val MIN_PROTOCOL_VERSION = 2
     const val MAX_PROTOCOL_VERSION = 3
-    val VERIFIED_VERSIONS = setOf("1.4.300", "1.4.309")
+    // Orca 1.x advertises feature support separately. A patch release does not
+    // need a new app build, but an unknown major or wire protocol must fail closed.
+    private val supportedVersion = Regex("""1\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?""")
+
+    fun supportsVersion(version: String?): Boolean = version != null && supportedVersion.matches(version)
 
     internal fun checkProtocol(status: JsonObject) {
-        val version = status["protocolVersion"]?.jsonPrimitive?.intOrNull ?: 0
-        if (version !in MIN_PROTOCOL_VERSION..MAX_PROTOCOL_VERSION)
-            throw OrcaIncompatibleVersionException(version, status["appVersion"]?.jsonPrimitive?.contentOrNull.orEmpty())
+        val version = (status["protocolVersion"] as? JsonPrimitive)?.intOrNull ?: 0
+        val app = (status["appVersion"] as? JsonPrimitive)?.contentOrNull
+        if (version !in MIN_PROTOCOL_VERSION..MAX_PROTOCOL_VERSION || !supportsVersion(app))
+            throw OrcaIncompatibleVersionException(version, app.orEmpty())
     }
 
     internal fun supportsOrderedInput(status: JsonObject) =
@@ -60,7 +65,6 @@ object OrcaInventory {
         val status = rpc.call("status.get").jsonObject
         val protocolVersion = (status["protocolVersion"] as? JsonPrimitive)?.intOrNull ?: 0
         val appVersion = (status["appVersion"] as? JsonPrimitive)?.contentOrNull.orEmpty()
-        checkProtocol(status)
         val caps = (status["capabilities"] as? JsonArray)
             ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
             ?.toSet()
@@ -167,7 +171,6 @@ object OrcaInventory {
             serverPublicKey = serverPublicKey,
             serverVersion = appVersion,
             protocolVersion = protocolVersion,
-            unverifiedVersion = appVersion.isNotEmpty() && appVersion !in VERIFIED_VERSIONS,
             items = terminals + chats,
             workspaces = workspaces,
             updatedAt = now,

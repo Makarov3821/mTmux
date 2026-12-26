@@ -446,7 +446,6 @@ class OrcaLiveTerminal private constructor(
                 try {
                     // Verify protocol compatibility and exact target terminal existence before subscribing.
                     val status = live.call("status.get").jsonObject
-                    OrcaInventory.checkProtocol(status)
                     check(JsonPrimitive("terminal.binary-stream.v1") in status.getValue("capabilities").jsonArray)
                     val list = live.call("terminal.list", buildJsonObject {
                         putJsonArray("handles") { add(handle) }
@@ -497,7 +496,6 @@ class OrcaLiveTerminal private constructor(
             require(worktreeId.isNotBlank() && title.isNotBlank())
             return MobileClient(ssh, port, runtimeId).connected(device) { rpc ->
                 val status = rpc.call("status.get").jsonObject
-                OrcaInventory.checkProtocol(status)
                 check(JsonPrimitive("session-tabs.create-terminal-shell.v1") in status.getValue("capabilities").jsonArray)
                 val worktrees = OrcaInventory.listAll("worktrees") { limit ->
                     rpc.call("worktree.list", buildJsonObject { put("limit", limit) }).jsonObject

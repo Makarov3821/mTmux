@@ -37,6 +37,20 @@ class OrcaChatAppTest {
         }
     }
 
+    @Test fun recentTargetsSurviveOnlyMatchingProcessRestarts() {
+        val chat = RecentTask("p", "host", 22, "u", "tmux", "pin", null, "same", "work",
+            backend = "orca-chat", orcaGeneration = 1, orcaRuntimeId = "old", orcaHandle = "session1",
+            orcaAgent = "codex", orcaWorkspaceId = "ws")
+        val next = chat.copy(orcaRuntimeId = "new")
+        assertTrue(chat.sameOrcaTarget(next))
+        assertFalse(chat.sameOrcaTarget(next.copy(orcaGeneration = 2)))
+        assertFalse(chat.sameOrcaTarget(next.copy(orcaWorkspaceId = "another")))
+        assertFalse(chat.sameOrcaTarget(next.copy(orcaAgent = "opencode")))
+        val terminal = chat.copy(backend = "orca", orcaIncarnationId = "first")
+        assertTrue(terminal.sameOrcaTarget(terminal.copy(orcaRuntimeId = "new")))
+        assertFalse(terminal.sameOrcaTarget(terminal.copy(orcaRuntimeId = "new", orcaIncarnationId = "second")))
+    }
+
     @Test fun delayedReceiptNeverClearsANewerDraft() {
         val draft = ChatDraft()
         draft.text = "next"

@@ -16,6 +16,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.mtmux.core.*
 import dev.mtmux.orca.*
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -95,8 +97,10 @@ internal fun OrcaPairingDialog(
         orcaCache.clear(profile.id)
         store.forgetOrca(profile.id)
         val stored = checkNotNull(authStore.loadDevice(profile.id, saved.authGeneration))
-        client.connected(stored) { it.call("status.get") }
-        return authStore.confirmRoute(saved, port, routeRev)
+        val authenticatedVersion = client.connected(stored) {
+            it.call("status.get").jsonObject.getValue("appVersion").jsonPrimitive.content
+        }
+        return authStore.confirmRoute(saved, port, routeRev, runtime, authenticatedVersion)
     }
 
     fun verifyRoute(current: OrcaAuthRecord) {
@@ -106,14 +110,21 @@ internal fun OrcaPairingDialog(
         scope.launch(Dispatchers.Main.immediate) {
             runCatching {
                 withSsh { ssh ->
-                    val port = profile.orcaPort.takeIf { it in 1..65535 } ?: run {
-                        val found = OrcaDiscovery.discover(ssh, profile.orcaCliPath, profile.orcaDataDir)
-                        check(found.runtimeId == current.runtimeId)
-                        checkNotNull(found.port)
-                    }
+                    val discovered = if (profile.orcaPort in 1..65535) null
+                        else OrcaDiscovery.discover(ssh, profile.orcaCliPath, profile.orcaDataDir)
+                    val port = if (discovered == null) profile.orcaPort else checkNotNull(discovered.port)
                     val device = checkNotNull(authStore.loadDevice(profile.id, current.authGeneration))
-                    MobileClient(ssh, port, current.runtimeId).connected(device) { it.call("status.get") }
-                    val confirmed = authStore.confirmRoute(current, port, routeRev)
+                    val runtime = discovered?.runtimeId ?: current.runtimeId
+                    val (actual, version) = try {
+                        MobileClient(ssh, port, runtime).connected(device) {
+                            runtime to it.call("status.get").jsonObject.getValue("appVersion").jsonPrimitive.content
+                        }
+                    } catch (changed: OrcaRuntimeChangedException) {
+                        // With discovery the advertised and authenticated IDs must agree.
+                        if (discovered != null) throw changed
+                        changed.runtimeId to changed.appVersion
+                    }
+                    val confirmed = authStore.confirmRoute(current, port, routeRev, actual, version)
                     orcaCache.clear(profile.id)
                     store.forgetOrca(profile.id)
                     confirmed

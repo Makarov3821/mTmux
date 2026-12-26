@@ -65,6 +65,27 @@ class OrcaPhase1AppTest {
         }
     }
 
+    @Test fun restartOnlyUpdatesMetadataForTheCurrentVerifiedPairing() {
+        val prefs = MemoryPrefs()
+        val box = JvmAesBox()
+        val first = OrcaAuthStore(prefs, box)
+        val second = OrcaAuthStore(prefs, box)
+        val pub = Base64.getEncoder().encodeToString(ByteArray(32) { 1 })
+        val device = MobileDevice.fromStored(pub, "device", 1, ByteArray(32) { 2 })
+        val old = first.save("p", "first", 6800, "1.4.309", device, "route")
+        val restored = first.confirmRuntime(old, "second", "1.4.321")
+        assertEquals(old.copy(runtimeId = "second", appVersion = "1.4.321"), restored)
+        assertArrayEquals(device.exportPrivateKey(), second.loadDevice("p", old.authGeneration)!!.exportPrivateKey())
+        assertEquals(restored, second.confirmRuntime(old, "second", "1.4.321"))
+        assertTrue(runCatching { second.confirmRuntime(old, "third", "1.5.0") }.isFailure)
+        assertTrue(runCatching { second.confirmRuntime(restored, "third", "2.0.0") }.isFailure)
+        assertTrue(runCatching { second.confirmRuntime(restored, "", "1.5.0") }.isFailure)
+        assertEquals(restored, first.record("p"))
+        val rerouted = first.confirmRoute(restored, 6801, "route2", "third", "1.5.0")
+        assertTrue(runCatching { second.confirmRuntime(restored, "fourth", "1.6.0") }.isFailure)
+        assertEquals(rerouted, second.record("p"))
+    }
+
     @Test fun staleCallbacksCannotRevokeOrRebindANewPairingAcrossStores() {
         val prefs = MemoryPrefs()
         val box = JvmAesBox()

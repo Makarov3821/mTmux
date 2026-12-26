@@ -1,6 +1,10 @@
 package dev.mtmux.orca
 
+import dev.mtmux.core.BackendRegistry
+import dev.mtmux.core.BackendConnectionState
 import dev.mtmux.core.Login
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import dev.mtmux.core.PinStore
 import dev.mtmux.core.SshClient
 import dev.mtmux.core.Tmux
@@ -33,6 +37,23 @@ class MobileIntegrationTest {
             val device = client.register(MobileOffer.fromCli(pair.output, port))
             assertTrue(ssh.isReusable())
             try {
+                // A saved 0.10.0 pairing keeps the server and device keys across
+                // restarts, but its process ID is stale. Only a new inventory may adopt it.
+                BackendRegistry().use { registry ->
+                    val backend = OrcaSessionBackend("test", registry,
+                        loadTarget = { OrcaTargetConfig("test", port, "previous-process", device) },
+                        acquireSsh = { ssh }, releaseSsh = { _, _ -> })
+                    registry.register(backend)
+                    val snapshot = runBlocking {
+                        backend.refresh()
+                        assertEquals(BackendConnectionState.READY, backend.connectionState.value)
+                        checkNotNull(backend.observeInventory().first())
+                    }
+                    assertEquals(runtime.content, snapshot.runtimeId)
+                    assertEquals(device.server, snapshot.serverPublicKey)
+                    assertTrue(OrcaInventory.supportsVersion(snapshot.serverVersion))
+                    assertTrue(snapshot.items.all { it.ref.runtimeId == runtime.content })
+                }
                 repeat(2) {
                     client.connected(device) { rpc ->
                         assertFalse(ssh.isReusable())

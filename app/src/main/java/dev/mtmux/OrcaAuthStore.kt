@@ -4,6 +4,7 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import dev.mtmux.orca.MobileDevice
+import dev.mtmux.orca.OrcaInventory
 import kotlinx.serialization.json.*
 import java.security.KeyStore
 import java.util.Base64
@@ -199,12 +200,28 @@ class OrcaAuthStore internal constructor(
         }
     }
 
+    /** An authenticated restart changes process metadata only. An older refresh
+     * must never overwrite a newer runtime, a changed route or a replacement key. */
+    internal fun confirmRuntime(expected: OrcaAuthRecord, runtime: String, version: String): OrcaAuthRecord = synchronized(lock) {
+        require(runtime.isNotBlank() && OrcaInventory.supportsVersion(version))
+        val id = expected.profileId
+        check(!expected.revoked && expected.latchedV2 && expected.verifiedRouteRevision.isNotBlank())
+        val next = expected.copy(runtimeId = runtime, appVersion = version)
+        val current = record(id)
+        if (current == next) return next
+        check(current == expected)
+        check(preferences.edit().putString("meta:$id", encodeRecord(next)).commit())
+        next
+    }
+
     /** Bind only the exact key that just authenticated on the new SSH route. */
-    fun confirmRoute(expected: OrcaAuthRecord, port: Int, revision: String): OrcaAuthRecord = synchronized(lock) {
+    fun confirmRoute(expected: OrcaAuthRecord, port: Int, revision: String,
+                     runtime: String = expected.runtimeId, version: String = expected.appVersion): OrcaAuthRecord = synchronized(lock) {
+        require(runtime.isNotBlank() && OrcaInventory.supportsVersion(version))
         require(port in 1..65535 && revision.isNotBlank())
         val id = expected.profileId
         check(!expected.revoked && record(id) == expected)
-        val confirmed = expected.copy(port = port, verifiedRouteRevision = revision,
+        val confirmed = expected.copy(port = port, verifiedRouteRevision = revision, runtimeId = runtime, appVersion = version,
             authGeneration = expected.authGeneration + 1)
         check(preferences.edit().putLong("gen:$id", confirmed.authGeneration)
             .putString("meta:$id", encodeRecord(confirmed)).remove("launch:$id").commit())

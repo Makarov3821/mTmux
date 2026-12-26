@@ -258,10 +258,9 @@ class G0ProtocolVerificationTest {
                         val m2 = UUID.randomUUID().toString().take(6)
                         val cliSend = ssh.exec("$cli terminal send --environment local --terminal ${Tmux.quote(handle)} --text ${Tmux.quote("echo AFTER-KILL-$m2-\$(stty size)")} --enter --json")
                         assertEquals(0, cliSend.status)
-                        val out = collectOutput(viewer, "AFTER-KILL-$m2-")
-                        val sizeMatch = Regex("AFTER-KILL-$m2-(\\d+ \\d+)").find(out)?.groupValues?.get(1)
+                        val sizePattern = Regex("AFTER-KILL-$m2-(\\d+ \\d+)\\r?\\n")
+                        val sizeMatch = collectOutput(viewer, sizePattern).groupValues[1]
                         println("G0-08[$version] sizeAfterAbruptMobileDisconnect=$sizeMatch")
-                        assertNotNull(sizeMatch, "Second client must stay live after abrupt mobile disconnect")
                         viewer.setPhoneFit(false)
                     }
                 }
@@ -325,14 +324,14 @@ class G0ProtocolVerificationTest {
         fail("Missing expected output: $expected")
     }
 
-    private fun collectOutput(term: MobileClient.Terminal, prefix: String): String {
+    private fun collectOutput(term: MobileClient.Terminal, pattern: Regex): MatchResult {
         val buf = StringBuilder()
         repeat(80) {
             val ev = term.nextEvent()
             if (ev["type"] == JsonPrimitive("data")) buf.append(ev.getValue("chunk").jsonPrimitive.content)
-            val idx = buf.indexOf(prefix)
-            if (idx >= 0 && buf.indexOf('\n', idx) >= 0) return buf.toString()
+            // The shell may echo the command in a separate frame before stty returns.
+            pattern.find(buf)?.let { return it }
         }
-        fail("Missing expected line prefix: $prefix")
+        fail("Missing expected terminal output: $pattern")
     }
 }

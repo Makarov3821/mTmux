@@ -17,7 +17,6 @@ internal fun registeredChatAgents(reply: JsonObject): List<String> =
 
 class LaunchWorkspaceChanged : IllegalStateException("Orca workspace changed")
 class LaunchAgentUnavailable(val signInRequired: Boolean) : IllegalStateException("Orca agent unavailable")
-class LaunchVersionUnsupported : IllegalStateException("Orca launch version unsupported")
 
 data class LaunchOptions(val model: String? = null, val effort: String? = null, val fullAccess: Boolean = false) {
     internal fun fields(choices: LaunchChoices): JsonObject {
@@ -95,7 +94,7 @@ class OrcaChatLauncher(
         guard()
         val inv = OrcaInventory.fetch(this, profile, device.server, runtime)
         val snapshot = inv.snapshot
-        if (!snapshot.complete || snapshot.identityConflict || snapshot.serverVersion !in OrcaInventory.VERIFIED_VERSIONS ||
+        if (!snapshot.complete || snapshot.identityConflict ||
             !work.executionHost.isLocalServer || snapshot.workspaces.singleOrNull { it.id == work.id }?.let {
                 it.executionHost == work.executionHost && it.path == work.path
             } != true) throw ChatTargetLost()
@@ -109,8 +108,6 @@ class OrcaChatLauncher(
                                       onProgress: ((LaunchForm) -> Unit)? = null): LaunchForm {
         guard()
         val status = call("status.get").jsonObject
-        OrcaInventory.checkProtocol(status)
-        if (status.text("appVersion") !in OrcaInventory.VERIFIED_VERSIONS) throw LaunchVersionUnsupported()
         val supported = status.getValue("capabilities").jsonArray.mapNotNull { it.jsonPrimitive.contentOrNull }.toSet()
         if (!supported.containsAll(listOf(OrcaChat.STRUCTURED, launch, "agent-session.create-options.v1",
                 "agent-session.permission-modes.v1", "agent-session.send-recorded.v1"))) throw ChatRefused()

@@ -9,6 +9,35 @@ import java.util.Base64
 import kotlin.test.*
 
 class OrcaPhase1UnitTest {
+    @Test fun compatibleMajorStillRequiresKnownProtocol() {
+        fun status(version: String?, protocol: Int) = buildJsonObject {
+            if (version != null) put("appVersion", version)
+            put("protocolVersion", protocol)
+        }
+        for (version in listOf("1.4.300", "1.4.309", "1.4.321", "1.18.0", "1.99.13-beta.2+build")) {
+            for (protocol in 2..3) OrcaInventory.checkProtocol(status(version, protocol))
+        }
+        for (version in listOf(null, "", "1", "1.", "1.x", "10.4.321", "2.0.0", "0.99.0", "1.4.321oops"))
+            assertFailsWith<OrcaIncompatibleVersionException> { OrcaInventory.checkProtocol(status(version, 3)) }
+        for (protocol in listOf(0, 1, 4))
+            assertFailsWith<OrcaIncompatibleVersionException> { OrcaInventory.checkProtocol(status("1.4.321", protocol)) }
+    }
+
+    @Test fun onlySuccessfulMatchingStatusCanReportARestart() {
+        val reply = json("""{"id":"a","ok":true,"_meta":{"runtimeId":"next"},"result":{"appVersion":"1.4.321","protocolVersion":3}}""")
+        fun parse(r: JsonObject) = rpcResult("old", r, "a", "status.get")
+        assertEquals("next", assertFailsWith<OrcaRuntimeChangedException> { parse(reply) }.runtimeId)
+        assertFailsWith<RpcRejectedException> { parse(JsonObject(reply + ("ok" to JsonPrimitive(false)))) }
+        for (invalid in listOf(
+            { rpcResult("old", reply, "b", "status.get") },
+            { rpcResult("old", reply, "a", "terminal.send") },
+            { parse(JsonObject(reply + ("_meta" to json("""{"runtimeId":""}""")))) },
+            { parse(JsonObject(reply + ("_meta" to json("""{"runtimeId":null}""")))) },
+            { parse(JsonObject(reply + ("result" to json("""{"appVersion":"2.0.0","protocolVersion":3}""")))) },
+            { parse(JsonObject(reply + ("result" to json("""{"appVersion":"1.4.321","protocolVersion":3,"runtimeId":"other"}""")))) }
+        )) assertFalse(assertFails { invalid() } is OrcaRuntimeChangedException)
+    }
+
     @Test fun truncatedListExpandsAndIncompleteResponsesAreNotAuthoritative() {
         val requested = mutableListOf<Int>()
         val response = OrcaInventory.listAll("terminals") { limit ->

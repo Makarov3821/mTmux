@@ -63,7 +63,9 @@ internal class OrcaChatController(
     private var job: Job? = null
     private var ssh: SshClient? = null
     @Volatile private var attempt = 0L
-    private var remembered = false
+    private var rememberedRuntime: String? = null
+    var activeTask by mutableStateOf(task)
+        private set
     var history by mutableStateOf<ChatHistory?>(null)
         private set
     var chat by mutableStateOf<OrcaChat?>(null)
@@ -91,18 +93,19 @@ internal class OrcaChatController(
         job?.cancel()
     }
 
-    private fun open(connection: SshClient, token: Long, previous: ChatHistory?): OrcaChat {
+    private fun open(connection: SshClient, token: Long, previous: ChatHistory?, record: OrcaAuthRecord): OrcaChat {
         if (!current(token) || !task.matches(profile) || profile !in profiles.all()) throw ChatTargetLost()
         val login = profiles.login(profile)
         if (task.hostKey.isBlank() || pins.getString(login.trustEndpoint, null) != task.hostKey)
             throw AppError(R.string.err_trust_changed)
-        val record = auth.record(key.profileId) ?: throw ChatTargetLost()
         if (record.revoked) throw AppError(R.string.orca_revoked)
-        if (record.runtimeId != key.runtime || record.authGeneration != key.generation) throw ChatTargetLost()
+        if (record.authGeneration != key.generation) throw ChatTargetLost()
         if (record.verifiedRouteRevision != profiles.orcaTargetRevision(profile)) throw AppError(R.string.orca_route_changed)
         val device = auth.loadDevice(profile.id, key.generation) ?: throw ChatTargetLost()
         connection.connect(login)
-        return OrcaChat(MobileClient(connection, record.port, key.runtime), device, key.target, previous) { current(token) }
+        // watch() checks workspace, agent and session again before publishing history.
+        return OrcaChat(MobileClient(connection, record.port, record.runtimeId), device, key.target,
+            previous) { current(token) && auth.record(profile.id) == record }
     }
 
     fun start() {
@@ -113,6 +116,7 @@ internal class OrcaChatController(
                 if (retry > 0) delay(500L shl (retry - 1))
                 val token = ++attempt
                 val previous = history
+                val previousRuntime = activeTask.orcaRuntimeId
                 val pending = draft.operation
                 val connection = SshClient(object : PinStore {
                     override fun get(endpoint: String) = pins.getString(endpoint, null)
@@ -121,33 +125,42 @@ internal class OrcaChatController(
                 try {
                     withContext(Dispatchers.IO) {
                         connection.use {
-                            val live = open(it, token, previous)
+                            val record = auth.record(key.profileId) ?: throw ChatTargetLost()
+                            val live = open(it, token, previous.takeIf { previousRuntime == record.runtimeId }, record)
+                            val target = task.copy(orcaRuntimeId = record.runtimeId)
                             var first = true
-                            live.watch { snapshot ->
-                                val initial = first
-                                first = false
-                                val receipt = if (initial && pending != null && live.writable)
-                                    live.delivery(pending) else null
-                                val saved = initial && !remembered && current(token) && runCatching {
-                                    profiles.rememberTask(task.copy(usedAt = System.currentTimeMillis()))
-                                }.isSuccess
-                                scope.launch {
-                                    if (!current(token)) return@launch
-                                    if (receipt != null) draft.reconcile(checkNotNull(pending), receipt)
-                                    draft.operation?.let { id ->
-                                        snapshot.deliveries[id]?.let { draft.reconcile(id, it) }
+                            try {
+                                live.watch { snapshot ->
+                                    val initial = first
+                                    first = false
+                                    val receipt = if (initial && pending != null && live.writable)
+                                        live.delivery(pending) else null
+                                    val saved = initial && rememberedRuntime != record.runtimeId && current(token) && runCatching {
+                                        profiles.rememberTask(target.copy(usedAt = System.currentTimeMillis()))
+                                    }.isSuccess
+                                    scope.launch {
+                                        if (!current(token)) return@launch
+                                        if (receipt != null) draft.reconcile(checkNotNull(pending), receipt)
+                                        draft.operation?.let { id ->
+                                            snapshot.deliveries[id]?.let { draft.reconcile(id, it) }
+                                        }
+                                        draft.answers.keys.toList().filter { it !in snapshot.requests }
+                                            .forEach { draft.answers.remove(it) }
+                                        if (draft.uncertainAnswer !in snapshot.requests) draft.uncertainAnswer = null
+                                        if (saved) {
+                                            rememberedRuntime = record.runtimeId
+                                            onConnected()
+                                        }
+                                        activeTask = target
+                                        history = snapshot
+                                        chat = live
+                                        if (initial) problem = if (rememberedRuntime == record.runtimeId) null else R.string.status_recent_not_saved
                                     }
-                                    draft.answers.keys.toList().filter { it !in snapshot.requests }
-                                        .forEach { draft.answers.remove(it) }
-                                    if (draft.uncertainAnswer !in snapshot.requests) draft.uncertainAnswer = null
-                                    if (saved) {
-                                        remembered = true
-                                        onConnected()
-                                    }
-                                    history = snapshot
-                                    chat = live
-                                    if (initial) problem = if (remembered) null else R.string.status_recent_not_saved
                                 }
+                            } catch (changed: OrcaRuntimeChangedException) {
+                                // Reconnect only the read subscription. Never replay a pending send or approval.
+                                if (first && current(token)) auth.confirmRuntime(record, changed.runtimeId, changed.appVersion)
+                                throw changed
                             }
                         }
                     }
@@ -157,7 +170,8 @@ internal class OrcaChatController(
                     when (error) {
                         is OrcaAuthRejectedException -> { revoke(); return@launch }
                         is AppError -> { problem = error.res; return@launch }
-                        is ChatTargetLost, is OrcaIncompatibleVersionException, is RpcRejectedException -> {
+                        is OrcaIncompatibleVersionException -> { problem = R.string.orca_incompatible; return@launch }
+                        is ChatTargetLost, is RpcRejectedException -> {
                             problem = R.string.chat_lost
                             return@launch
                         }

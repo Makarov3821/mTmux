@@ -233,29 +233,40 @@ private class HomeRefresh {
                     }
                 )
                 backendRegistry.register(backend)
-                val outcome = runCatching { withContext(Dispatchers.IO) { backend.refresh() } }
+                val outcome = runCatching {
+                    withContext(Dispatchers.IO) {
+                        backend.refresh()
+                        val snapshot = backend.observeInventory().value
+                            ?: return@withContext record
+                        ensureActive()
+                        check(snapshot.serverPublicKey == record.publicKeyB64)
+                        orcaAuth.confirmRuntime(record, checkNotNull(snapshot.runtimeId), checkNotNull(snapshot.serverVersion))
+                    }
+                }
                 if (orcaRevisions[profile.id] != rev) return@withPermit
                 if (orcaAuth.generation(profile.id) != authGen) {
                     orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.PAIRING_REQUIRED)
                     return@withPermit
                 }
-                outcome.onSuccess {
-                    val snap = backend.observeInventory().let { flow ->
-                        var latest: InventorySnapshot? = null
-                        if (flow is kotlinx.coroutines.flow.StateFlow<InventorySnapshot?>) latest = flow.value
-                        latest
-                    }
+                outcome.onSuccess { confirmed ->
+                    val snap = backend.observeInventory().value
                     if (snap != null) {
                         val conflict = snap.identityConflict || orcaAuth.conflictingProfiles(profile.id).isNotEmpty()
-                        val prior = orcaRows[profile.id]?.snapshot
+                        val prior = orcaRows[profile.id]?.snapshot?.takeIf { it.runtimeId == snap.runtimeId }
                         val stamped = snap.copy(identityConflict = conflict,
                             items = snap.items.map { it.copy(ref = it.ref.copy(authGeneration = authGen)) })
                         if (snap.complete) {
                             withContext(Dispatchers.IO) {
-                                runCatching { orcaCache.writeIfCurrent(profile.id, authGen, { orcaAuth.generation(profile.id) }, stamped) }
+                                runCatching { orcaCache.writeIfCurrent(profile.id, authGen, {
+                                    if (orcaAuth.record(profile.id) == confirmed) authGen else -1L
+                                }, stamped) }
                             }
                         }
-                        if (orcaRevisions[profile.id] != rev || orcaAuth.generation(profile.id) != authGen) return@withPermit
+                        if (orcaRevisions[profile.id] != rev) return@withPermit
+                        if (orcaAuth.record(profile.id) != confirmed) {
+                            orcaRows[profile.id] = OrcaRow(state = BackendConnectionState.ERROR, error = uiText(R.string.orca_restarted))
+                            return@withPermit
+                        }
                         val handles = stamped.items.mapTo(hashSetOf()) { it.ref.kind to (it.ref.handle ?: it.ref.stableId) }
                         val visible = if (snap.complete || prior == null) stamped else stamped.copy(
                             items = stamped.items + prior.items.filterNot { old ->
@@ -264,7 +275,6 @@ private class HomeRefresh {
                         )
                         orcaRows[profile.id] = OrcaRow(visible, BackendConnectionState.READY, identityConflict = conflict,
                             canStartChat = backend.capabilities.value.nativeChat && !conflict && snap.complete &&
-                                snap.serverVersion in dev.mtmux.orca.OrcaInventory.VERIFIED_VERSIONS &&
                                 "agent-session.create-options.v1" in backend.capabilities.value.supported,
                             canCreate = backend.capabilities.value.terminalCreate, canAttach = backend.capabilities.value.terminalAttach)
                     } else {
@@ -711,7 +721,8 @@ private class HomeRefresh {
                                     val current = orcaLines[profile.id]?.firstOrNull { line ->
                                         val ref = line.item.ref
                                         ref.kind == SessionKind.CHAT && ref.stableId == chat.orcaHandle &&
-                                            ref.runtimeId == chat.orcaRuntimeId && ref.authGeneration == chat.orcaGeneration
+                                            ref.workspaceId == chat.orcaWorkspaceId && ref.agent == chat.orcaAgent &&
+                                            ref.authGeneration == chat.orcaGeneration
                                     }
                                     val label = current?.let { listOfNotNull(it.project, it.compactTree, it.agent, it.number)
                                         .joinToString(" · ") } ?: chat.orcaAgent.orcaAgentName()
@@ -880,9 +891,6 @@ private class HomeRefresh {
                                     if (dualBackend) BackendSectionHeader(BackendKind.ORCA)
                                     if (orcaState.identityConflict) {
                                         NoticeStrip(stringResource(R.string.orca_identity_conflict), Tone.DANGER, UiSymbol.ALERT_CIRCLE, Modifier.padding(horizontal=10.dp, vertical=4.dp))
-                                    }
-                                    if (orcaState.snapshot?.unverifiedVersion == true && !orcaState.snapshot.serverVersion.isNullOrBlank()) {
-                                        NoticeStrip(stringResource(R.string.orca_unverified_version, orcaState.snapshot.serverVersion!!), Tone.WARNING, UiSymbol.INFO, Modifier.padding(horizontal=10.dp, vertical=4.dp))
                                     }
                                     if (orcaState.state == BackendConnectionState.PAIRING_REQUIRED || orcaState.state == BackendConnectionState.REVOKED) {
                                         NoticeStrip(

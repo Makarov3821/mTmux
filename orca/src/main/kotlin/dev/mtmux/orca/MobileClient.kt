@@ -25,6 +25,11 @@ class OrcaAuthRejectedException(message: String = "Orca device authentication re
 class OrcaIncompatibleVersionException(val protocolVersion: Int, val appVersion: String) :
     IllegalStateException("Incompatible Orca protocol version $protocolVersion ($appVersion)")
 
+// Only a successful, authenticated status reply may identify a replacement
+// process. Never repin a live socket or automatically replay an operation.
+class OrcaRuntimeChangedException internal constructor(val runtimeId: String, val appVersion: String) :
+    IllegalStateException("Orca runtime changed")
+
 class MobileOffer private constructor(
     internal val server: String,
     internal val token: String,
@@ -106,9 +111,16 @@ internal fun rpcResult(runtimeId: String, reply: JsonObject, id: String, method:
         val reason = (error?.get("message") as? JsonPrimitive)?.contentOrNull ?: ""
         throw RpcRejectedException(method, code, reason)
     }
-    check(reply.getValue("_meta").jsonObject["runtimeId"] == JsonPrimitive(runtimeId)) {
-        "Orca runtime changed"
+    val actual = reply.getValue("_meta").jsonObject["runtimeId"]
+    if (method == "status.get") {
+        val status = reply.getValue("result").jsonObject
+        check(actual is JsonPrimitive && actual.isString && actual.content.isNotBlank())
+        check("runtimeId" !in status || status["runtimeId"] == actual)
+        OrcaInventory.checkProtocol(status)
+        if (actual.content != runtimeId)
+            throw OrcaRuntimeChangedException(actual.content, status.getValue("appVersion").jsonPrimitive.content)
     }
+    check(actual == JsonPrimitive(runtimeId)) { "Orca runtime changed" }
     return reply.getValue("result")
 }
 
@@ -208,7 +220,6 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
                     val runtime = reply.getValue("_meta").jsonObject.getValue("runtimeId").jsonPrimitive.content
                     require(runtime.isNotBlank())
                     val status = rpcResult(runtime, reply, id, "status.get").jsonObject
-                    OrcaInventory.checkProtocol(status)
                     runtime to status.getValue("appVersion").jsonPrimitive.content
                 }
             }
@@ -219,7 +230,7 @@ class MobileClient(private val ssh: SshClient, private val port: Int, private va
         val key = Ed25519PrivateKeyParameters(SecureRandom())
         return session(offer.server, offer.token, null) { rpc ->
             // Verify the encrypted peer's runtime before registering any device.
-            OrcaInventory.checkProtocol(rpc.call("status.get").jsonObject)
+            rpc.call("status.get")
             val registered = rpc.call("pairing.registerDeviceKey", buildJsonObject {
                 put("devicePublicKeyB64", key.generatePublicKey().encoded.base64())
                 put("deviceProofB64", key.prove("register", rpc.hash))

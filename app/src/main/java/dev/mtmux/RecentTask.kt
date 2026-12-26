@@ -24,6 +24,14 @@ data class RecentTask(
 ) {
     val isChat: Boolean get() = backend == "orca-chat"
     val isOrca: Boolean get() = isChat || backend == "orca" && orcaHandle.isNotEmpty()
+    internal fun sameOrcaTarget(other: RecentTask): Boolean {
+        if (!isOrca || backend != other.backend || profileId != other.profileId ||
+            orcaGeneration != other.orcaGeneration || orcaHandle != other.orcaHandle) return false
+        if (isChat) return orcaWorkspaceId == other.orcaWorkspaceId && orcaAgent == other.orcaAgent
+        return orcaRuntimeId == other.orcaRuntimeId ||
+            (orcaIncarnationId.isNotBlank() && orcaIncarnationId == other.orcaIncarnationId)
+    }
+
     val binding: PaneBinding? get() = if (isOrca) null else identity?.let { PaneBinding.parse(it.split(':')[2], it) }
     fun matches(profile: ServerProfile): Boolean {
         val base = profileId == profile.id && host == profile.host && port == profile.port &&

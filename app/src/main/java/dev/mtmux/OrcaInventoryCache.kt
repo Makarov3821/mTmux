@@ -96,7 +96,6 @@ class OrcaInventoryCache internal constructor(
         put("serverPublicKey", s.serverPublicKey.orEmpty())
         put("serverVersion", s.serverVersion.orEmpty())
         put("protocolVersion", s.protocolVersion ?: 0)
-        put("unverifiedVersion", s.unverifiedVersion)
         put("updatedAt", s.updatedAt)
         put("complete", s.complete)
         put("identityConflict", s.identityConflict)
@@ -208,7 +207,6 @@ class OrcaInventoryCache internal constructor(
             serverPublicKey = j["serverPublicKey"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() },
             serverVersion = j["serverVersion"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotEmpty() },
             protocolVersion = j["protocolVersion"]?.jsonPrimitive?.intOrNull?.takeIf { it > 0 },
-            unverifiedVersion = j["unverifiedVersion"]?.jsonPrimitive?.booleanOrNull ?: false,
             items = items,
             workspaces = workspaces,
             updatedAt = j["updatedAt"]?.jsonPrimitive?.longOrNull ?: 0L,

@@ -83,7 +83,6 @@ class OrcaChat(
     private fun validate(rpc: MobileClient.Rpc): Boolean {
         if (!current()) throw ChatTargetLost()
         val status = rpc.call("status.get").jsonObject
-        OrcaInventory.checkProtocol(status)
         val caps = status.getValue("capabilities").jsonArray
         if (JsonPrimitive(STRUCTURED) !in caps) throw ChatTargetLost()
         val listing = rpc.call("session.tabs.listAll").jsonObject
@@ -103,8 +102,7 @@ class OrcaChat(
         supportsAttachments = JsonPrimitive("agent-session.attachments.phone.v1") in caps
         supportsRename = JsonPrimitive("agent-session.rename.phone.v1") in caps
         supportsDelete = JsonPrimitive("agent-session.delete.phone.v1") in caps
-        return status.text("appVersion") in OrcaInventory.VERIFIED_VERSIONS &&
-            JsonPrimitive("agent-session.send-recorded.v1") in caps &&
+        return JsonPrimitive("agent-session.send-recorded.v1") in caps &&
             tab["writable"] != JsonPrimitive(false)
     }
 
